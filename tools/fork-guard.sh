@@ -35,4 +35,38 @@ grep -q 'PUB2' "$TESTS" ||
 grep -q '^const publishesCommand = ' "$HOOK" ||
   fail "Definition von publishesCommand fehlt in redact.ts"
 
+# hardening-1: the four fixes (withhold an incompletely scanned result, judge a structured value by its field name,
+# never report a call that ran as refused, scan floor) and the tests that pin them. Each marker is in the code
+# and in the tests; a sync that merges them away fails here instead of passing quietly.
+DETECT=$PLUGIN/hooks/detect.ts
+grep -qF 'fork-patch(hardening-1, findings 1 and 3)' "$HOOK" ||
+  fail "Marker fork-patch(hardening-1, findings 1 and 3) fehlt in redact.ts"
+grep -qF 'fork-patch(hardening-1, finding 1)' "$HOOK" ||
+  fail "Marker fork-patch(hardening-1, finding 1) fehlt in redact.ts"
+grep -qF 'fork-patch(hardening-1, finding 2)' "$DETECT" ||
+  fail "Marker fork-patch(hardening-1, finding 2) fehlt in detect.ts"
+grep -qF 'fork-patch(hardening-1, finding 4)' "$DETECT" ||
+  fail "Marker fork-patch(hardening-1, finding 4) fehlt in detect.ts"
+grep -q '^const ranWithheld = ' "$HOOK" ||
+  fail "ranWithheld fehlt in redact.ts"
+grep -q 'ranWithheld(r, ' "$HOOK" ||
+  fail "ranWithheld wird in redact.ts nicht aufgerufen"
+# the walk hands the field name on, and the incomplete check comes before the "nothing hidden" return
+grep -qF 'fn(value, field)' "$DETECT" ||
+  fail "walk reicht den Feldnamen nicht an fn (detect.ts)"
+awk '/if \(st\.incomplete\) return ranWithheld/ { a = NR } /if \(tags\.size === 0\) return r$/ { b = NR } END { exit !(a && b && a < b) }' "$HOOK" ||
+  fail "st.incomplete wird in redact.ts nicht vor dem Treffer-Test geprueft"
+grep -q '^export function scrubField(' "$DETECT" ||
+  fail "scrubField fehlt in detect.ts"
+grep -q 'scrubField(field, out, cfg)' "$HOOK" ||
+  fail "scrubField ist in redact.ts nicht eingehaengt"
+grep -q '^const MIN_SCANNABLE = 6$' "$DETECT" ||
+  fail "MIN_SCANNABLE = 6 fehlt in detect.ts"
+grep -q 'text.length < MIN_SCANNABLE' "$DETECT" ||
+  fail "MIN_SCANNABLE wird in scrubSecrets nicht benutzt (detect.ts)"
+for t in HARD1-F1 HARD1-F2 HARD1-F3 HARD1-F4 HARD1-G; do
+  grep -q "$t" "$TESTS" ||
+    fail "Test $t fehlt in redact.test.ts"
+done
+
 echo "fork-guard: Fork-Patch vorhanden"

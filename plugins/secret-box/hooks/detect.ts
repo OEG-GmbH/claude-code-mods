@@ -1141,21 +1141,52 @@ function scrubCommandLines(text: string, cfg: Config): string {
   return out
 }
 
+// A value under a key that says it is public is left: a publishable key.
+function namedValue(cfg: Config, key: string, v: string): string {
+  if (/public|publishable/i.test(key)) return v
+  if (PUBLIC_PREFIX.test(v) && !/secret|private/i.test(key) && isPublicId(v, false, cfg)) return v
+  if (shortKeyStatus(key, v)) return v
+  return pairOut(cfg, '', v)
+}
+
+// A value whose name sits in a sibling field.
+function siblingValue(cfg: Config, name: string, v: string): string {
+  if (PW_NAME.test(name)) return namedValue(cfg, name, v)
+  if (KEY_NAME.test(name) && !/public|publishable/i.test(name) && looksSecret(v, 'key=', cfg)) return mint('SECRET', v)
+  return v
+}
+
+// fork-patch(hardening-1, finding 2): a string of a structured result is judged by the name of its field, the way
+// a password or key is by its name in text. `walk` hands every string over alone, so the name was lost and the
+// value was judged bare. The same two rules as for a sibling `name` field apply (siblingValue), with one change:
+// a field name must END in the secret word (`password`, `dbPassword`, `api_key`, `refresh_token`, a plural
+// for a list), because `author` or `sessionId` merely contain one. A value no name decides on goes through the
+// text scan as before. Forms that only the text detectors know (a Docker `auth` entry, a HAR cookie, Terraform
+// state) are not rebuilt here; they stay a known limit of structured results.
+const FIELD_KEY = /(?:key|token|secret|credential)$/i
+const fieldForm = (key: string): string => (/[^s]s$/i.test(key) && !PW_NAME.test(key) ? key.slice(0, -1) : key)
+
+// Whether a field name is judged by its name, so a caller that caches scans keys the cache on it.
+export const isSecretField = (key: string): boolean => key !== '' && (PW_NAME.test(fieldForm(key)) || FIELD_KEY.test(fieldForm(key)))
+
+// The name adds to the text scan and never replaces it: whatever the text scan hides stays hidden (and is
+// remembered the same way, e.g. the password inside a connection URL). The name rules run on a value of at most
+// 400 characters, the longest the text assignments take: `isStandIn` is not built for longer input.
+const NAMED_MAX = 400
+
+export function scrubField(key: string, v: string, cfg: Config): string {
+  const plain = scrubSecrets(v, cfg)
+  if (plain !== v || v.length < 3 || v.length > NAMED_MAX || !isSecretField(key) || WHOLE_TAG.test(v)) return plain
+  const f = fieldForm(key)
+  if (PW_NAME.test(f)) return namedValue(cfg, f, v)
+  // A key or token has no spaces: a sentence under a field named `key` is a label.
+  return !/\s/.test(v) && !/public|publishable/i.test(f) && looksSecret(v, 'key=', cfg) ? mint('SECRET', v) : v
+}
+
 function scrubAssignments(text: string, cfg: Config): string {
   let out = text
-  // A value under a key that says it is public is left: a publishable key.
-  const value = (head: string, key: string, v: string, tail = ''): string => {
-    if (/public|publishable/i.test(key)) return head + v + tail
-    if (PUBLIC_PREFIX.test(v) && !/secret|private/i.test(key) && isPublicId(v, false, cfg)) return head + v + tail
-    if (shortKeyStatus(key, v)) return head + v + tail
-    return pairOut(cfg, head, v, tail)
-  }
-  // A value whose name sits in a sibling field.
-  const sibling = (head: string, name: string, v: string, tail = ''): string => {
-    if (PW_NAME.test(name)) return value(head, name, v, tail)
-    if (KEY_NAME.test(name) && !/public|publishable/i.test(name) && looksSecret(v, 'key=', cfg)) return head + mint('SECRET', v) + tail
-    return head + v + tail
-  }
+  const value = (head: string, key: string, v: string, tail = ''): string => head + namedValue(cfg, key, v) + tail
+  const sibling = (head: string, name: string, v: string, tail = ''): string => head + siblingValue(cfg, name, v) + tail
   if (/pass|secret|key|token|pw/i.test(out)) {
     out = out.replace(STRONG_QUOTED, (_m, head: string, _q: string, key: string, quote: string, v: string) => value(head + quote, key, v, quote))
     out = out.replace(APP_PASSWORD, (_m, head: string, v: string) => pairOut(cfg, head, v))
@@ -1527,8 +1558,14 @@ function scrubTokens(text: string, cfg: Config): string {
   })
 }
 
+// fork-patch(hardening-1, finding 4): the shortest text a detector can hide is `pw:a1b`, a short key name, a
+// separator and the three characters of the shortest value (`{3,200}` above; a value of lowercase letters only
+// or of digits only after `pw` is a status or a count and is kept). The floor was 8, so a whole string such as
+// `pw:q9x2` or `pw:a1b` was never read.
+const MIN_SCANNABLE = 6
+
 export function scrubSecrets(text: string, cfg: Config): string {
-  if (text.length < 8) return text
+  if (text.length < MIN_SCANNABLE) return text
   // A whole value that is base64 (or base64url) of text holding a secret.
   if (text.length >= 256 && BASE64_VALUE.test(text) && !cfg.allow.has(text) && base64HoldsSecret(text)) return mint('SECRET', text)
   const outer = parked
@@ -1634,8 +1671,11 @@ const MAX_DEPTH = 64
 // in the same result then withholds it rather than hand the part on raw.
 export type WalkState = { incomplete: boolean }
 
-export function walk(value: unknown, fn: (s: string) => string, st: WalkState = { incomplete: false }, depth = 0, key = ''): unknown {
-  if (typeof value === 'string') return MEDIA_KEYS.has(key) && BASE64_VALUE.test(value) && !base64HoldsSecret(value) ? value : fn(value)
+// fork-patch(hardening-1, finding 2): `fn` also gets the name of the field the string sits in (an array item
+// inherits it), and for the `value` of a `{name, value}` pair the `name` beside it: a Kubernetes env entry,
+// a HAR header. `''` where there is none.
+export function walk(value: unknown, fn: (s: string, field: string) => string, st: WalkState = { incomplete: false }, depth = 0, key = '', field = key): unknown {
+  if (typeof value === 'string') return MEDIA_KEYS.has(key) && BASE64_VALUE.test(value) && !base64HoldsSecret(value) ? value : fn(value, field)
   if (value === null || typeof value !== 'object') return value
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value
   if (depth >= MAX_DEPTH) {
@@ -1643,14 +1683,16 @@ export function walk(value: unknown, fn: (s: string) => string, st: WalkState = 
     return value
   }
   // Array items inherit the key, so `data: [<base64>, ...]` stays media.
-  if (Array.isArray(value)) return value.map((v) => walk(v, fn, st, depth + 1, key))
+  if (Array.isArray(value)) return value.map((v) => walk(v, fn, st, depth + 1, key, field))
   const proto = Object.getPrototypeOf(value)
   if (proto !== Object.prototype && proto !== null) {
     st.incomplete = true
     return value
   }
+  const obj = value as Record<string, unknown>
+  const pair = typeof obj.name === 'string' && 'value' in obj
   const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = walk(v, fn, st, depth + 1, k)
+  for (const [k, v] of Object.entries(obj)) out[k] = walk(v, fn, st, depth + 1, k, pair && k === 'value' ? (obj.name as string) : k)
   return out
 }
 

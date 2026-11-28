@@ -849,6 +849,18 @@ for (const text of ROUND_TRIP) {
   if (!st.incomplete) fail('WALK  a value it cannot rewrite was not reported')
 }
 
+// hardening-1 finding 2. The walker tells the callback the name of the field a string sits in: an array item
+// inherits it, the `value` of a `{name, value}` pair takes the `name`, a top-level string has none.
+{
+  const seen: string[] = []
+  walk({ a: 'x', b: { c: ['y', { d: 'z' }] }, env: [{ name: 'DB_PASSWORD', value: 'w' }] }, (s, field) => (seen.push(`${field}:${s}`), s))
+  const want = 'a:x,c:y,d:z,name:DB_PASSWORD,DB_PASSWORD:w'
+  if (seen.join(',') !== want) fail(`WALK  field names are ${seen.join(',')}, want ${want}`)
+  const top: string[] = []
+  walk('plain', (s, field) => (top.push(`${field}:${s}`), s))
+  if (top.join(',') !== ':plain') fail('WALK  a top-level string got a field name')
+}
+
 // R8. A base64url body under a media key that decodes to text holding a
 // key is scanned and hidden whole; real media is still passed through.
 {

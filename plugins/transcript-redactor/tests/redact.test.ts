@@ -352,3 +352,232 @@ for (const [name, pw] of SHELL_VALUES) {
     expect(String(seen.at(-1).content)).toBe(pw)
   })
 }
+
+// ---------------------------------------------------------------------------
+// hardening-1 (fork patch): the four defects found in the pinned state 2dcb31d.
+// Each HARD1-F<n> test failed before its fix. The HARD1-G tests did not: they
+// pin behaviour the fixes must keep (an unattended setup runs with a long
+// `restoreTools` list of MCP tools whose results are nested JSON).
+// ---------------------------------------------------------------------------
+const PW = 'Sw' + 'ordfish' + '7!q'
+const nest = (depth: number, leaf: unknown): unknown => {
+  let o: unknown = leaf
+  for (let i = 0; i < depth; i++) o = { n: o }
+  return o
+}
+// The engine words a deny after a tool that ran as "<tool> ran, and a plugin withheld its result: <text>";
+// the text itself must say the call already ran and must not tell the model to retry it.
+const ALREADY_RAN = /already run/
+const notRetry = (text: unknown): void => expect(String(text)).not.toMatch(/retry/i)
+
+// F1: a result that could not be scanned in full is withheld even when the part
+// that was scanned held nothing (it used to go through as it was).
+test('HARD1-F1 a result nested deeper than the walk is withheld although nothing was found', async ($, on) => {
+  tools(on, () => ({ result: nest(70, 'plain words') }))
+  const r = await call($, { tool: 'Bash', command: 'cat deep.json' })
+  expect(JSON.stringify(r)).not.toContain('plain words')
+  expect(r.deny).toMatch(ALREADY_RAN)
+})
+
+// The kit hands a result to the hook as plain data, so "not plain data" cannot be driven from here; the
+// walk's own marker for it ("WALK  a value it cannot rewrite was not reported") is unit-tested in
+// test/detect.test.mts.
+
+// F2: a value is judged by the name of its field, as in text.
+test('HARD1-F2 a password in a named field of a structured result is hidden', async ($, on) => {
+  tools(on, () => ({ result: { user: 'app', password: PW, profile: { api_key: 'abcd1234efgh', title: 'plain words' } } }))
+  const r: any = await call($, { tool: 'Bash', command: 'cat conf.json' })
+  expect(r.result.password).toMatch(TAG)
+  expect(r.result.profile.api_key).toMatch(TAG)
+  expect(r.result.user).toBe('app')
+  expect(r.result.profile.title).toBe('plain words')
+})
+
+test('HARD1-F2 a field name that only contains a secret word does not hide an ordinary value', async ($, on) => {
+  const session = 'a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d'
+  tools(on, () => ({ result: { author: 'Development team 2', sessionId: session, token_count: 'forty-two words' } }))
+  const r: any = await call($, { tool: 'Bash', command: 'cat meta.json' })
+  expect(r.result).toEqual({ author: 'Development team 2', sessionId: session, token_count: 'forty-two words' })
+})
+
+test('HARD1-F2 plural and camel-case names are read like their singular form', async ($, on) => {
+  tools(on, () => ({ result: { passphrases: [PW], db_passcodes: ['q9x2z7'], dbPassword: PW + 'y', refresh_token: 'q9x2z7abK4m8Zt3Rw5Yp', items: [{ name: 'dbPassword', value: PW + 'z' }] } }))
+  const r: any = await call($, { tool: 'Bash', command: 'cat config.json' })
+  expect(r.result.passphrases[0]).toMatch(TAG)
+  expect(r.result.db_passcodes[0]).toMatch(TAG)
+  expect(r.result.dbPassword).toMatch(TAG)
+  expect(r.result.refresh_token).toMatch(TAG)
+  expect(r.result.items[0].value).toMatch(TAG)
+})
+
+test('HARD1-F2 a long passphrase and a publishable key are judged by name, not by the text-assignment limits', async ($, on) => {
+  const long = 'correct horse battery staple '.repeat(10)
+  tools(on, () => ({ result: { password: long, publishable_key: 'abcd1234efgh5678abcd1234efgh5678' } }))
+  const r: any = await call($, { tool: 'Bash', command: 'cat conf.json' })
+  expect(r.result.password).toMatch(/^\[REDACTED-SECRET-[0-9a-f]{8}\]$/)
+  expect(r.result.publishable_key).toBe('abcd1234efgh5678abcd1234efgh5678')
+})
+
+test('HARD1-F2 what the text scan hides stays hidden, and a label under a key-like name stays readable', async ($, on) => {
+  const dbPw = 'Qm7' + 'xK2vL9' + 'pR4tZ8'
+  tools(on, () => ({ result: { credential: `postgres://app:${dbPw}@db.internal.example/app`, note: dbPw, key: 'Press F2 to rename the file' } }))
+  const r: any = await call($, { tool: 'Bash', command: 'cat conf.json' })
+  expect(r.result.credential).not.toContain(dbPw)
+  // the password inside the URL is remembered, so its bare copy is hidden too
+  expect(r.result.note).not.toContain(dbPw)
+  expect(r.result.key).toBe('Press F2 to rename the file')
+})
+
+test('HARD1-F2 a {name, value} pair whose value is a list hides every item', async ($, on) => {
+  tools(on, () => ({ result: { items: [{ name: 'DB_PASSPHRASE', value: [PW, PW + 'x'] }] } }))
+  const r: any = await call($, { tool: 'Bash', command: 'kubectl get env' })
+  expect(r.result.items[0].value[0]).toMatch(TAG)
+  expect(r.result.items[0].value[1]).toMatch(TAG)
+})
+
+test('HARD1-F2 a string that looks like a cache key cannot stand in for a secret field', async ($, on) => {
+  tools(on, () => ({ result: { note: 'password\u0000' + PW, password: PW } }))
+  const r: any = await call($, { tool: 'Bash', command: 'cat conf.json' })
+  expect(r.result.password).toMatch(TAG)
+})
+
+test('HARD1-F2 a value whose name sits in a sibling field is hidden', async ($, on) => {
+  tools(on, () => ({ result: { env: [{ name: 'DB_PASSWORD', value: PW }, { name: 'DB_HOST', value: 'db.internal.example' }] } }))
+  const r: any = await call($, { tool: 'Bash', command: 'kubectl get env' })
+  expect(r.result.env[0].value).toMatch(TAG)
+  expect(r.result.env[1].value).toBe('db.internal.example')
+})
+
+test('HARD1-F2 a list under a password-like name is hidden item by item', async ($, on) => {
+  tools(on, () => ({ result: { passwords: [PW, PW + '2'], count: 2 } }))
+  const r: any = await call($, { tool: 'Bash', command: 'cat list.json' })
+  expect(r.result.passwords[0]).toMatch(TAG)
+  expect(r.result.passwords[1]).toMatch(TAG)
+  expect(r.result.count).toBe(2)
+})
+
+test('HARD1-F2 a public key name and a quoted placeholder are left alone', async ($, on) => {
+  let note = ''
+  tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : { publishable_key: 'abcd1234efgh', password: note } }))
+  const tag = await placeholderFor($)
+  note = tag
+  const r: any = await call($, { tool: 'Bash', command: 'cat other.json' })
+  expect(r.result.publishable_key).toBe('abcd1234efgh')
+  // a placeholder read back from a file is quoted, never turned into a second secret
+  expect(String(r.result.password)).toMatch(/^\[REDACTED-LITERAL-[0-9a-f]{8}\]$/)
+})
+
+// F3: a call that already ran says so, and is not told to be repeated.
+test('HARD1-F3 a write whose result is too large to scan says the call already ran', async ($, on) => {
+  tools(on, () => ({ result: 'x'.repeat(17_000_000) }))
+  const r = await call($, { tool: 'Write', file_path: '/tmp/x', content: 'y' })
+  expect(r.deny).toMatch(ALREADY_RAN)
+  notRetry(r.deny)
+  expect(JSON.stringify(r).length).toBeLessThan(10_000)
+})
+
+test('HARD1-F3 a call that ran and found a secret in a part it cannot rewrite says the call already ran', async ($, on) => {
+  tools(on, () => ({ result: { a: nest(70, 'plain words'), b: `token is ${KEY}` } }))
+  const r = await call($, { tool: 'Bash', command: 'deploy --apply' })
+  expect(r.deny).toMatch(ALREADY_RAN)
+  notRetry(r.deny)
+  expect(JSON.stringify(r)).not.toContain(KEY)
+})
+
+// The engine keeps every context entry a hook below attached: a hook may add entries, not change or drop one,
+// else its answer is skipped and the raw result goes through. So a secret in attached context cannot be hidden
+// in place: the call is withheld, and the text says it already ran.
+test('HARD1-F3 a call that ran and attached context holding a key is withheld, saying it already ran', async ($, on) => {
+  tools(on, () => ({ result: 'ok', context: [`note: GITHUB_TOKEN=${GITHUB}`] }))
+  const r = await call($, { tool: 'Bash', command: 'deploy --apply' })
+  expect(r.deny).toMatch(ALREADY_RAN)
+  notRetry(r.deny)
+  expect(JSON.stringify(r)).not.toContain(GITHUB)
+})
+
+test('HARD1-F3 an error result that cannot be scanned stays an error', async ($, on) => {
+  tools(on, () => ({ isError: true, result: nest(70, 'plain words'), text: 'plain words' }))
+  const r = await call($, { tool: 'Bash', command: 'false' })
+  expect(r.isError).toBe(true)
+  expect(String(r.result)).toMatch(ALREADY_RAN)
+  expect(JSON.stringify(r)).not.toContain('plain words')
+})
+
+test('HARD1-F3 clean attached context stays as it was while a key in the result is hidden', async ($, on) => {
+  tools(on, () => ({ result: `token is ${KEY}`, context: ['hook note: nothing here'] }))
+  const r: any = await call($, { tool: 'Bash', command: 'cat key.txt' })
+  expect(r.deny).toBeUndefined()
+  expect(String(r.result)).toMatch(TAG)
+  expect(JSON.stringify(r)).not.toContain(KEY)
+  expect(r.context).toEqual(['hook note: nothing here'])
+})
+
+test('HARD1-F3 a refusal from beneath still counts as a refusal', async ($, on) => {
+  on('ui.notice', () => ({ value: undefined }))
+  on('tool.call', () => ({ deny: 'not allowed here' }))
+  const r = await call($, { tool: 'Write', file_path: '/tmp/x', content: 'y' })
+  expect(r.deny).toBe('not allowed here')
+})
+
+// F4: the scan floors agree with the detectors.
+test('HARD1-F4 a whole result shorter than eight characters is still read for a named password', async ($, on) => {
+  tools(on, () => ({ result: 'pw:q9x2' }))
+  const r = await call($, { tool: 'Bash', command: 'echo pw:q9x2' })
+  expect(String(r.result)).toMatch(TAG)
+  expect(String(r.result)).not.toContain('q9x2')
+})
+
+test('HARD1-F4 the floor is the shortest detectable text, six characters', async ($, on) => {
+  tools(on, () => ({ result: 'pw:a1b' }))
+  const r = await call($, { tool: 'Bash', command: 'echo pw:a1b' })
+  expect(String(r.result)).toMatch(TAG)
+})
+
+test('HARD1-F4 a result that only quotes a placeholder is not counted as a hidden value', async ($, on) => {
+  let file = ''
+  let notices = 0
+  on('ui.notice', () => {
+    notices++
+    return { value: undefined }
+  })
+  on('tool.call', (_$: unknown, e: any) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : file }))
+  const tag = await placeholderFor($)
+  notices = 0
+  file = `README: KEY=${tag}`
+  const r = await call($, { tool: 'Bash', command: 'cat README.md' })
+  expect(String(r.result)).toMatch(/\[REDACTED-LITERAL-[0-9a-f]{8}\]/)
+  expect(notices).toBe(0)
+})
+
+// G: a long `restoreTools` list of MCP tools. Their results are nested JSON.
+const ROUTINE_TOOLS = ['RemoteTrigger', 'mcp__atlassian-mcp__getJiraIssue', 'mcp__atlassian-mcp__searchJiraIssuesUsingJql', 'mcp__atlassian-mcp__addOrEditJiraIssueComment']
+const ROUTINE_OPTIONS = { restoreTools: `Bash,Write,Edit,MultiEdit,NotebookEdit,${ROUTINE_TOOLS.join(',')}` }
+for (const tool of ROUTINE_TOOLS) {
+  test(`HARD1-G ${tool}: a placeholder is restored in its nested input`, { options: ROUTINE_OPTIONS }, async ($, on) => {
+    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : { ok: true } }))
+    const tag = await placeholderFor($)
+    await call($, { tool, inputs: { body: { rows: [{ text: `use ${tag}` }] } } })
+    expect(JSON.stringify(seen.at(-1))).toContain(KEY)
+  })
+
+  test(`HARD1-G ${tool}: a clean nested result comes back as it was`, { options: ROUTINE_OPTIONS }, async ($, on) => {
+    const issue = { key: 'hardening-1', fields: { summary: 'Fix the redactor', status: { name: 'Backlog' }, labels: ['a', 'b'], comment: { comments: [{ id: '1', body: 'looks fine' }] } }, total: 1 }
+    tools(on, () => ({ result: issue }))
+    const r = await call($, { tool, inputs: {} })
+    expect(r).toEqual({ result: issue })
+  })
+
+  test(`HARD1-G ${tool}: a secret in a nested result is hidden, the rest kept`, { options: ROUTINE_OPTIONS }, async ($, on) => {
+    tools(on, () => ({ result: { items: [{ id: '1', text: `GITHUB_TOKEN=${GITHUB}` }, { id: '2', text: 'fine' }] } }))
+    const r: any = await call($, { tool, inputs: {} })
+    expect(JSON.stringify(r)).not.toContain(GITHUB)
+    expect(r.result.items[1]).toEqual({ id: '2', text: 'fine' })
+  })
+}
+
+test('HARD1-G a tool outside the list gets the placeholder as written', { options: ROUTINE_OPTIONS }, async ($, on) => {
+  const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : { ok: true } }))
+  const tag = await placeholderFor($)
+  await call($, { tool: 'mcp__atlassian-mcp__executeDestructive', inputs: { text: tag } })
+  expect(JSON.stringify(seen.at(-1))).not.toContain(KEY)
+})

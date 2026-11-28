@@ -3,6 +3,8 @@ import {
   makeConfig,
   scrubSecrets,
   scrubPii,
+  scrubField,
+  isSecretField,
   restore,
   mint,
   walk,
@@ -27,6 +29,21 @@ const SCAN_CAP = 16_000_000
 const WITHHELD =
   'transcript-redactor could not scan this result in time, so it was withheld. Narrow the output (head, grep, offset) and retry.'
 const BLOCK_WITHHELD = '[transcript-redactor withheld this text: the scan failed]'
+
+// fork-patch(hardening-1, findings 1 and 3): the answer for a call that already ran and whose result cannot be
+// given on. The engine words a deny after a tool that answered without error as "<tool> ran, and a plugin
+// withheld its result: <text>" (type reference of `ToolCallResult.deny`), so a deny is the right shape for it,
+// and the text must not tell the model to repeat the call ("Narrow the call and retry" did, and a repeated
+// write runs twice). A hook answer of another shape is checked against the tool's output schema and skipped
+// when it does not fit, which hands the raw result on: the only answers used here are a deny and, for an
+// error without attached context, the error form the pinned state already used. A hook may not change or
+// drop a context entry a hook below attached (the answer is skipped), so a result with context is a deny too.
+const ranWithheld = <R extends { isError?: boolean; context?: readonly unknown[] }>(r: R, why: string): R => {
+  const msg = `transcript-redactor: ${why}. The call has already run: do not repeat a call that changes something. To read the output, run a read-only call with narrower output (head, grep, offset).`
+  const hasContext = r.context !== undefined && r.context.length > 0
+  if (r.isError && !hasContext) return { isError: true as const, result: msg, text: msg } as unknown as R
+  return { deny: msg } as unknown as R
+}
 
 // Tools whose answer carries live placeholders, so they are not turned into
 // quoted (LITERAL) ones: the subagent tools, whose answer holds placeholders
@@ -81,9 +98,10 @@ function looksBinary(text: string): boolean {
 export const register: Register = (on, options) => {
   const cfg = makeConfig(options as Record<string, unknown>)
 
-  const scrub = (text: string): string => {
+  // `field` is the name of the field a string of a structured result sits in; `''` for plain text.
+  const scrub = (text: string, field = ''): string => {
     let out = text
-    if (cfg.secrets) out = scrubSecrets(out, cfg)
+    if (cfg.secrets) out = scrubField(field, out, cfg)
     if (cfg.pii) out = scrubPii(out, cfg)
     return out
   }
@@ -151,24 +169,32 @@ export const register: Register = (on, options) => {
     const escape = !LIVE_TAG_TOOLS.has(e.tool)
     const st: WalkState = { incomplete: false }
     // The result and the text often hold the same string: scan it once.
-    const memo = new Map<string, string>()
-    const clean = (s: string): string => {
+    // A string under a field named like a secret is judged by that name (fork-patch hardening-1), so it is cached per
+    // name: one map per name, so no string can ever collide with another name's entry.
+    const memos = new Map<string, Map<string, string>>()
+    const clean = (s: string, field = ''): string => {
+      const name = cfg.secrets && isSecretField(field) ? field : ''
+      let memo = memos.get(name)
+      if (!memo) memos.set(name, (memo = new Map()))
       const done = memo.get(s)
       if (done !== undefined) return done
       guard(s, next)
-      const out = rehideHanded(scrub(escape ? escapeLiteralTags(s) : s))
+      const out = rehideHanded(scrub(escape ? escapeLiteralTags(s) : s, name))
       memo.set(s, out)
       return out
     }
     const { value, tags } = collect(() => ({
       result: walk(r.result, clean, st),
       text: r.text === undefined ? undefined : clean(r.text),
-      context: r.context?.map(clean),
+      context: r.context?.map((c) => clean(c)),
     }))
+    // fork-patch(hardening-1, finding 1): a part of the result could not be walked (too deep, or not plain data).
+    // It may hold a secret the scan never saw, with or without a hit elsewhere, so the whole result is
+    // withheld. It used to be withheld only after a hit.
+    if (st.incomplete) return ranWithheld(r, 'its result was withheld, a part of it cannot be scanned (too deep, or not plain data)')
     if (tags.size === 0) return r
-    // Something was hidden, and part of the result could not be rewritten:
-    // that part may hold the same secret, so the whole result is withheld.
-    if (st.incomplete) return { deny: 'transcript-redactor: a secret sits in a part of this result it cannot rewrite (too deep, or not plain data). Narrow the call and retry.' }
+    // The context a tool attaches cannot be rewritten (see ranWithheld): a secret in it means the call is withheld.
+    if (value.context?.some((c, i) => c !== r.context![i])) return ranWithheld(r, 'its result was withheld, context attached to it holds a secret and context cannot be rewritten')
 
     const n = countHidden(tags)
     if (cfg.notify && n > 0) $.ui.notice(e.tool_use_id, `${brand.name}: hid ${n} value(s)`)
@@ -179,9 +205,9 @@ export const register: Register = (on, options) => {
     // Nothing ran yet: refuse the call. The tool answered: withhold it.
     if (!next.called) return { deny: WITHHELD }
     const r = await next(e)
-    if (r.deny !== undefined) return { deny: WITHHELD }
-    if (r.isError) return { isError: true as const, result: WITHHELD, text: WITHHELD }
-    return { deny: WITHHELD }
+    // Beneath refused or ended the call, and its message could not be scanned. Whether it ran is not known here.
+    if (r.deny !== undefined) return { deny: 'transcript-redactor: a hook beneath refused or ended this call, and its message could not be scanned, so it was withheld. Whether the call ran is not known: check its effect before you repeat it.' }
+    return ranWithheld(r, 'its result was withheld, the scan could not finish (too large or out of time)')
   })
 
   // 3. The blocks attached to the first message (CLAUDE.md and friends).
