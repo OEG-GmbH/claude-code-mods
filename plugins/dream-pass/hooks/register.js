@@ -16,14 +16,33 @@
 // Output goes to the memory folder and to you, never back to Claude.
 
 const PANE = 'dream-pass'
+// An index line's link to a memory file: - [Title](file.md)
+const LINK = /\]\(([^)]+\.md)\)/
+// The index's own limits: a line or line count past these is a problem the code finds for free
+const INDEX_MAX_LINES = 200
+const INDEX_MAX_CHARS = 200
+// The dream writes the index tighter than that, so a few later additions don't trip the check
+const INDEX_TARGET_CHARS = 150
+
+/**
+ * One dream, or one check that found nothing to do
+ * @typedef {{ id: string, at: number, why: string, status: 'tidy' | 'dreaming' | 'done' | 'failed' | 'undone',
+ *   before?: number, after?: number, changes: { kind: string, file: string, why: string }[],
+ *   stamp?: string, note?: string, checked?: number, sessions?: number }} Run
+ */
 
 // Everything the band and the pane show
+/** @type {{ runs: Run[], busy: boolean, hidden: string | null }} */
 const S = {
   runs: [],        // newest last: { id, at, why, status, before, after, changes, stamp, note }
   busy: false,     // a dream is running; Claude's own memory writes wait for it
   hidden: null,    // the run id whose band was hidden
 }
 
+/**
+ * @param {import('claude-code').On} on
+ * @param {import('claude-code').PluginOptions} options
+ */
 export function register(on, options) {
   on('session.start', async ($, e, next) => {
     try {
@@ -33,7 +52,7 @@ export function register(on, options) {
         argumentHint: '[undo|where|show]',
       })
     } catch (err) {
-      $.ui.log('could not add /dream: ' + err.message)
+      $.ui.log('could not add /dream: ' + (err instanceof Error ? err.message : String(err)))
     }
     return next(e)
   })
@@ -43,14 +62,9 @@ export function register(on, options) {
     const result = await next(e)
     if (e.agentId || e.isAborted) return result
     const every = Number(await $.env.get('DREAM_PASS_EVERY')) || Number(options?.everyTurns) || 20
-    const key = 'turns:' + (await $.session.id())
-    const turns = ((await $.store.get(key)) || 0) + 1
-    await $.store.set(key, turns)
+    const turns = await countTurn($, 'turns:' + (await $.session.id()))
     if (turns % every !== 0) return result
-    const work = periodic($, options, 'every ' + every + ' turns')
-    // Headless runs exit when the hook returns, so a test can ask us to wait
-    if (await $.env.get('DREAM_PASS_SYNC')) await work
-    else work.catch((err) => $.ui.log('dream failed: ' + err.message))
+    await launch($, periodic($, options, 'every ' + every + ' turns'))
     return result
   })
 
@@ -58,7 +72,7 @@ export function register(on, options) {
   // while the full transcript is still there, but never hold compaction up.
   on('session.compact', async ($, e, next) => {
     if (!e.agentId && e.trigger !== 'precompute') {
-      dream($, options, 'before compaction').catch((err) => $.ui.log('dream failed: ' + err.message))
+      dream($, options, 'before compaction').catch((err) => logFailure($, err))
     }
     return next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)))
@@ -67,23 +81,24 @@ export function register(on, options) {
   on('command.run', { command: 'dream' }, async ($, e) => {
     const arg = e.args.trim()
     if (arg === 'where') $.ui.toast('memory folder: ' + (await memoryDir($, options)))
-    else if (arg === 'undo') await undo($, options)
+    else if (arg === 'undo') await startUndo($, options)
     else if (arg === 'show') await $.ui.open({ id: PANE, title: 'Dream pass', rows: 18 })
     else {
-      const work = dream($, options, '/dream')
-      if (await $.env.get('DREAM_PASS_SYNC')) await work
-      else work.catch((err) => $.ui.log('dream failed: ' + err.message))
+      await launch($, dream($, options, '/dream'))
     }
     // Print nothing Claude would read: the band, pane and toast carry the result
     return {}
   })
 
   // While a dream runs, Claude's own writes to the memory folder wait, so the
-  // dream can't overwrite a memory saved after it read the folder
-  on('tool.call', { tool: ['Write', 'Edit'] }, async ($, e, next) => {
+  // dream can't overwrite a memory saved after it read the folder.
+  // (MultiEdit is not in every build's tool names, 2.1.333's included.)
+  // @ts-expect-error MultiEdit is missing from this build's tool names
+  on('tool.call', { tool: ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'] }, async ($, e, next) => {
     if (!S.busy || e.agentId) return next(e)
     const dir = await memoryDir($, options)
-    return String(e.file_path || '').startsWith(dir + '/')
+    const input = /** @type {{ file_path?: unknown, notebook_path?: unknown }} */ (/** @type {unknown} */ (e))
+    return isInside(String(input.file_path || input.notebook_path || ''), dir)
       ? { deny: 'dream-pass is consolidating the memory folder right now. Try this write again in a minute.' }
       : next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)))
@@ -92,26 +107,51 @@ export function register(on, options) {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const run = S.runs.findLast((r) => r.status !== 'tidy')
     if (e.props.hasSurvey || !run || run.id === S.hidden) return next(e)
+    // The bands of other mods draw under ours, one row fewer; one that fails must not take ours with it
+    /** @type {import('claude-code').RenderElement | null} */
+    let below = null
+    try { below = await next({ ...e, props: { ...e.props, maxRows: Math.max(0, e.props.maxRows - 1) } }) } catch {}
     const { Box, Text, Button } = $.ui.resolve(e)
     const text = run.status === 'dreaming' ? 'Dream: dreaming over ' + run.before + ' memories (' + run.why + ') '
       : run.status === 'failed' ? 'Dream: failed (' + run.note + ') '
       : run.status === 'undone' ? 'Dream: undone, memory restored '
       : 'Dream: ' + summary(run) + ' '
-    return h(Box, null,
+    const band = h(Box, null,
       h(Text, { color: run.status === 'failed' ? 'red' : undefined, dimColor: run.status === 'done' }, text),
       h(Button, { key: 'open', label: 'Open', onPress: () => $.ui.open({ id: PANE, title: 'Dream pass', rows: 18 }) }),
       h(Text, null, ' '),
-      run.status === 'done' && h(Button, { key: 'undo', label: 'Undo', onPress: () => undo($, options) }),
+      run.status === 'done' && h(Button, { key: 'undo', label: 'Undo', onPress: () => startUndo($, options) }),
       run.status === 'done' && h(Text, null, ' '),
       h(Button, { key: 'hide', label: 'Hide', onPress: () => { S.hidden = run.id; $.ui.invalidate('ui.render') } }))
+    return /** @type {import('claude-code').RenderElement} */ (below ? h(Box, { flexDirection: 'column' }, band, below) : band)
   })
 
   // The pane: every dream this session, newest first, one row per file
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
-    return h(Box, { flexDirection: 'column' },
-      ...paneRows().map((r) => h(Text, { color: r.color, bold: r.bold, dimColor: r.dim, wrap: 'truncate-end' }, r.text || ' ')))
+    return /** @type {import('claude-code').RenderElement} */ (h(Box, { flexDirection: 'column' },
+      ...paneRows().map((r) => h(Text, { color: r.color, weight: r.bold ? 'bold' : undefined, dimColor: r.dim, wrap: 'truncate-end' }, r.text || ' '))))
   })
+}
+
+const logFailure = ($, err) => $.ui.log('dream failed: ' + err.message)
+
+// A dream runs behind the hook that started it. Headless runs exit when the
+// hook returns, so a test can ask us to wait with DREAM_PASS_SYNC.
+async function launch($, work) {
+  if (await $.env.get('DREAM_PASS_SYNC')) await work
+  else work.catch((err) => logFailure($, err))
+}
+
+// C:\x, C:/x, or a share: \\server\x or //server/x
+const WINDOWS_PATH = /^([A-Za-z]:[\\/]|\\\\|\/\/)/
+
+// Whether path is inside dir, with / or \ as the separator. Windows paths are compared
+// without case. memory-fork guards the same folder with the same check.
+export const isInside = (path, dir) => {
+  const windows = WINDOWS_PATH.test(dir) || WINDOWS_PATH.test(path)
+  const norm = (p) => (windows ? p.replace(/\\/g, '/').toLowerCase() : p)
+  return norm(path).startsWith(`${norm(dir)}/`)
 }
 
 // ---------- the gate ----------
@@ -145,15 +185,47 @@ async function periodic($, options, why) {
   addRun($, { why, status: 'tidy', note: r.isAnswered ? 'gate said tidy' : 'gate failed: ' + r.reason })
 }
 
+// One more turn on a counter in the store, by compare-and-set: the store is
+// shared by every session, so a plain get-then-set could lose a count
+async function countTurn($, key) {
+  for (let tries = 0; tries < 5; tries++) {
+    const held = await $.store.get(key, { isVersioned: true })
+    const turns = (Number(held.value) || 0) + 1
+    if ((await $.store.set(key, turns, { ifVersion: held.version })).isSet) return turns
+  }
+  return 0 // the store is that busy: skip this check
+}
+
+// One dream per memory folder at a time, across every session that shares it.
+// A claim in the store, taken by compare-and-set, and given up when the dream
+// ends; one older than LEASE_MS is a crashed session's, and is taken over.
+const LEASE_MS = 15 * 60_000
+
+export async function claimFolder($, dir, sid, now) {
+  const key = 'dreaming:' + dir
+  for (let tries = 0; tries < 3; tries++) {
+    const held = await $.store.get(key, { isVersioned: true })
+    const by = held.value
+    if (by && by.sid !== sid && now - by.at < LEASE_MS) return null
+    const r = await $.store.set(key, { sid, at: now }, { ifVersion: held.version })
+    if (r.isSet) return { key, version: r.version }
+  }
+  return null
+}
+
+async function releaseFolder($, claim) {
+  if (claim) await $.store.delete(claim.key, { ifVersion: claim.version }).catch(() => undefined)
+}
+
 // Problems code can find for free: the index's own rules
 export function indexProblems(files) {
   const index = files['MEMORY.md'] || ''
   const lines = index.split('\n')
-  const linked = [...index.matchAll(/\]\(([^)]+\.md)\)/g)].map((m) => m[1])
+  const linked = [...index.matchAll(new RegExp(LINK, 'g'))].map((m) => m[1])
   const out = []
-  if (lines.length > 200) out.push('index over 200 lines')
-  const long = lines.filter((l) => l.length > 200).length
-  if (long) out.push(long + ' index line(s) over 200 chars')
+  if (lines.length > INDEX_MAX_LINES) out.push(`index over ${INDEX_MAX_LINES} lines`)
+  const long = lines.filter((l) => l.length > INDEX_MAX_CHARS).length
+  if (long) out.push(`${long} index line(s) over ${INDEX_MAX_CHARS} chars`)
   const missing = linked.filter((f) => !(f in files)).length
   if (missing) out.push(missing + ' pointer(s) to missing files')
   const unlisted = Object.keys(files).filter((f) => f !== 'MEMORY.md' && !linked.includes(f)).length
@@ -180,12 +252,21 @@ async function dream($, options, why) {
   if (S.busy) return $.ui.toast('already dreaming')
   const dir = await memoryDir($, options)
   const dates = {}
-  const files = await readMemory($, dir, dates)
+  const versions = {}
+  const files = await readMemory($, dir, dates, versions)
   if (!files['MEMORY.md']) return $.ui.toast('no MEMORY.md in ' + dir)
   // Claude Code's own auto-dream holds this lock while it rewrites the folder
   if (await autoDreamRunning($, dir)) {
     addRun($, { why, status: 'tidy', note: "skipped, Claude Code's auto-dream is running" })
     return $.ui.toast("Claude Code's auto-dream is consolidating this folder, try again later")
+  }
+  const now = await $.clock.now()
+  const sid = await $.session.id()
+  // Another session's dream pass on this folder goes first
+  const claim = await claimFolder($, dir, sid, now)
+  if (!claim) {
+    addRun($, { why, status: 'tidy', note: 'skipped, another session is dreaming over this folder' })
+    return $.ui.toast('another session is dreaming over this memory folder, try again later')
   }
 
   S.busy = true
@@ -193,8 +274,6 @@ async function dream($, options, why) {
   try {
     // The fork sees the whole conversation; the mod hands it the files and
     // the evidence from past sessions, since the fork can't search them itself
-    const now = await $.clock.now()
-    const sid = await $.session.id()
     const evidence = { ...(await gatherEvidence($, dir, files, sid)), dates }
     run.checked = evidence.checked
     run.sessions = evidence.sessions
@@ -208,12 +287,16 @@ async function dream($, options, why) {
     const plan = parsePlan(r.text, files)
     if (!plan) return finish($, run, { status: 'failed', note: 'the reply was not JSON' })
     const stamp = new Date(now).toISOString().replace(/[:.]/g, '-')
-    const changes = await apply($, dir, files, plan, stamp, why)
+    const changes = await apply($, dir, files, versions, plan, stamp, why)
     finish($, run, { status: 'done', changes, stamp, after: count(await readMemory($, dir)) })
     $.ui.toast('dreamed: ' + summary(run), { timeoutMs: 8000 })
     $.ui.log('dreamed: ' + summary(run) + ' (' + why + '), checked ' + run.checked + ' sources and ' + run.sessions + ' recent sessions, backup in .dream-backup/' + stamp)
+  } catch (err) {
+    finish($, run, { status: 'failed', note: err instanceof Error ? err.message : String(err) })
+    throw err
   } finally {
     S.busy = false
+    await releaseFolder($, claim)
     $.ui.invalidate('ui.render')
   }
 }
@@ -246,7 +329,7 @@ Make these edits, and only where they are clearly right:
 - ADD a memory only for a preference, correction or fact the user stated at least twice (in two
   sessions, or in a session and this conversation) that no file covers yet.
 - Rewrite MEMORY.md: one line per surviving memory, "- [Title](file.md) - hook", each line under
-  150 characters, under 200 lines, grouped under the existing headings, every file listed once.
+  ${INDEX_TARGET_CHARS} characters, under ${INDEX_MAX_LINES} lines, grouped under the existing headings, every file listed once.
 Rules:
 - When two memories disagree, check the sources: the later, explicit statement wins. If the
   sources don't settle it, keep both and add "contradicts <file>, verify which is current".
@@ -278,58 +361,106 @@ export function parsePlan(text, files) {
   let json
   try { json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) } catch { return null }
   const ok = (n) => safeName(n) && n !== 'MEMORY.md'
+  // apply runs merges first, each deleting its sources: a merge that touches a file an
+  // earlier merge touched, or a later edit of a merged file, would undo that merge
+  const inMerge = new Set()
+  const merged = (json.merged || []).filter((m) => ok(m.into) && typeof m.content === 'string')
+    .map((m) => ({ ...m, from: (m.from || []).filter((f) => ok(f) && f !== m.into && f in files) }))
+    // A merge with no source left would overwrite `into` and record no change
+    .filter((m) => m.from.length > 0)
+    .filter((m) => {
+      const touched = [m.into, ...m.from]
+      if (touched.some((f) => inMerge.has(f))) return false
+      touched.forEach((f) => inMerge.add(f))
+      return true
+    })
   return {
-    merged: (json.merged || []).filter((m) => ok(m.into) && typeof m.content === 'string')
-      .map((m) => ({ ...m, from: (m.from || []).filter((f) => ok(f) && f !== m.into && f in files) })),
-    rewritten: (json.rewritten || []).filter((w) => ok(w.file) && w.file in files && typeof w.content === 'string'),
-    removed: (json.removed || []).filter((d) => ok(d.file) && d.file in files),
+    merged,
+    rewritten: (json.rewritten || []).filter((w) => ok(w.file) && w.file in files && !inMerge.has(w.file) && typeof w.content === 'string'),
+    removed: (json.removed || []).filter((d) => ok(d.file) && d.file in files && !inMerge.has(d.file)),
     // New memories only: an "added" file that already exists is ignored
-    added: (json.added || []).filter((a) => ok(a.file) && !(a.file in files) && typeof a.content === 'string'),
+    added: (json.added || []).filter((a) => ok(a.file) && !(a.file in files) && !inMerge.has(a.file) && typeof a.content === 'string'),
     index: typeof json.index === 'string' && json.index.trim() ? json.index.trim() + '\n' : null,
   }
 }
 
 // Back up, then write and delete. Returns one change per file touched.
-async function apply($, dir, files, plan, stamp, why) {
+//
+// Other writers share the folder while the dream drafts: a parallel session,
+// its memory-fork, Claude saving a memory. So every write and removal is a
+// compare-and-set against the version the dream read (0: a file it thought
+// absent). An edit whose file changed meanwhile is not made; the file stays
+// as the other writer left it, and the change list says `kept`. MEMORY.md is
+// built against the index as it stands at the end, and written again if
+// another writer beats that write.
+async function apply($, dir, files, versions, plan, stamp, why) {
   const backup = dir + '/.dream-backup/' + stamp
   for (const [name, text] of Object.entries(files)) await $.fs.write(backup + '/' + name, text)
   const changes = []
+  const kept = (file) => changes.push({ kind: 'kept', file, why: 'changed in another session meanwhile, left as it is' })
+  const read = (name) => (name in versions ? versions[name] : 0)
+  const isChanged = async (name) => {
+    const was = read(name)
+    const now = await versionOf($, dir + '/' + name)
+    return was !== undefined && now !== undefined && now !== was
+  }
+  const put = (name, text) => writeIfSame($, dir + '/' + name, text, read(name))
+  const drop = (name) => removeIfSame($, dir + '/' + name, read(name))
+  const merged = []
   for (const m of plan.merged) {
-    await $.fs.write(dir + '/' + m.into, m.content)
+    // A merge is all or nothing: if any of its files moved, none is touched
+    const moved = []
+    for (const f of [m.into, ...m.from]) if (await isChanged(f)) moved.push(f)
+    if (moved.length || !(await put(m.into, m.content))) {
+      for (const f of moved.length ? moved : [m.into]) kept(f)
+      continue
+    }
+    merged.push(m)
     for (const from of m.from) {
-      await removeFiles($, [dir + '/' + from])
-      changes.push({ kind: 'merged', file: from, why: 'merged into ' + m.into })
+      if (await drop(from)) changes.push({ kind: 'merged', file: from, why: 'merged into ' + m.into })
+      else kept(from)
     }
   }
   for (const w of plan.rewritten) {
-    await $.fs.write(dir + '/' + w.file, w.content)
-    changes.push({ kind: 'rewritten', file: w.file, why: w.why || '' })
+    if (await put(w.file, w.content)) changes.push({ kind: 'rewritten', file: w.file, why: w.why || '' })
+    else kept(w.file)
   }
   for (const d of plan.removed) {
-    await removeFiles($, [dir + '/' + d.file])
-    changes.push({ kind: 'removed', file: d.file, why: d.why || '' })
+    if (await drop(d.file)) changes.push({ kind: 'removed', file: d.file, why: d.why || '' })
+    else kept(d.file)
   }
   for (const a of plan.added) {
-    await $.fs.write(dir + '/' + a.file, a.content)
-    changes.push({ kind: 'added', file: a.file, why: a.why || '' })
+    if (await put(a.file, a.content)) changes.push({ kind: 'added', file: a.file, why: a.why || '' })
+    else kept(a.file)
   }
   // [[links]] to a merged file now point at the file it went into
   const moved = {}
-  for (const m of plan.merged) {
+  for (const m of merged) {
     for (const from of m.from) {
       for (const old of [from.replace(/\.md$/, ''), slug(files[from])]) if (old) moved[old] = slug(m.content) || m.into.replace(/\.md$/, '')
     }
   }
-  for (const [name, text] of Object.entries(await readMemory($, dir))) {
+  const nowVersions = {}
+  for (const [name, text] of Object.entries(await readMemory($, dir, {}, nowVersions))) {
     const linked = redirectLinks(text, moved)
     if (linked === text) continue
-    await $.fs.write(dir + '/' + name, linked)
+    // A file someone writes between this read and this write keeps its old links
+    if (!(await writeIfSame($, dir + '/' + name, linked, nowVersions[name]))) continue
     if (name !== 'MEMORY.md') changes.push({ kind: 'links', file: name, why: 'links now point at the merged file' })
   }
-  if (plan.index) plan.index = dropDeadPointers(plan.index, await readMemory($, dir))
-  if (plan.index && plan.index.trim() !== files['MEMORY.md'].trim()) {
-    await $.fs.write(dir + '/MEMORY.md', plan.index)
-    changes.push({ kind: 'index', file: 'MEMORY.md', why: plan.index.trim().split('\n').length + ' lines' })
+  if (plan.index) {
+    for (let tries = 0; tries < 3; tries++) {
+      const atVersion = {}
+      const now = await readMemory($, dir, {}, atVersion)
+      // The old rows come from MEMORY.md as it is now, with its links already redirected
+      const index = keepListed(dropDeadPointers(plan.index, now), now['MEMORY.md'] ?? files['MEMORY.md'] ?? '', now)
+      if (index.trim() === (now['MEMORY.md'] ?? '').trim()) break
+      if (await writeIfSame($, dir + '/MEMORY.md', index, atVersion['MEMORY.md'] ?? 0)) {
+        changes.push({ kind: 'index', file: 'MEMORY.md', why: index.trim().split('\n').length + ' lines' })
+        break
+      }
+      if (tries === 2) kept('MEMORY.md')
+    }
   }
   // What happened and why, kept beside the backup
   const log = ['# dream ' + stamp + ' (' + why + ')', '', ...changes.map((c) => c.kind + ' ' + c.file + ': ' + c.why)]
@@ -337,13 +468,62 @@ async function apply($, dir, files, plan, stamp, why) {
   return changes
 }
 
+// The version a file stands at now: 0 when it is not there
+async function versionOf($, path) {
+  try {
+    return (await $.fs.stat(path)).version
+  } catch {
+    return 0
+  }
+}
+
+// Write only while the file stands at `version` (0: only while absent).
+// With no version to go on (a hook answered the stat without one) it writes.
+export async function writeIfSame($, path, text, version) {
+  if (version === undefined) {
+    await $.fs.write(path, text)
+    return true
+  }
+  return (await $.fs.write(path, text, { ifVersion: version })).isSet
+}
+
+// Remove only while the file stands at `version`. One already gone counts as removed.
+export async function removeIfSame($, path, version) {
+  if (version === undefined) {
+    await $.fs.remove(path).catch(() => undefined)
+    return true
+  }
+  const r = await $.fs.remove(path, { ifVersion: version }).catch(() => ({ isDeleted: false, version: -1 }))
+  return r.isDeleted || r.version === 0
+}
+
 // Index lines that link to a file not in the folder are dropped, whatever the model wrote
 export function dropDeadPointers(index, files) {
   return index.split('\n').filter((line) => {
-    const m = line.match(/\]\(([^)]+\.md)\)/)
+    const m = line.match(LINK)
     return !m || m[1] in files
   }).join('\n')
 }
+
+// A memory the old index listed and the new one forgot keeps its old line. The plan's
+// index can't know which of its edits were dropped (an overlapping merge, say), so a
+// file that survived one of them would otherwise fall out of the index
+export function keepListed(index, oldIndex, files) {
+  const linked = new Set([...index.matchAll(new RegExp(LINK, 'g'))].map((m) => m[1]))
+  const lost = oldIndex.split('\n').filter((line) => {
+    const m = line.match(LINK)
+    if (!m || linked.has(m[1]) || !(m[1] in files)) return false
+    linked.add(m[1])
+    return true
+  })
+  return lost.length ? index.replace(/\n*$/, '\n') + lost.join('\n') + '\n' : index
+}
+
+// Undo from the command or the band: a failure is said, never left unhandled
+const startUndo = ($, options) => undo($, options).catch((err) => {
+  $.ui.log('undo failed: ' + err.message)
+  $.ui.toast('dream undo failed, memory may be half restored: ' + err.message)
+})
 
 // Put the newest backup back: its files return, files it didn't have go away
 async function undo($, options) {
@@ -356,15 +536,31 @@ async function undo($, options) {
   const stamp = stamps[stamps.length - 1]
   const saved = await readMemory($, root + '/' + stamp)
   delete saved['DREAM.md']
-  await removeFiles($, Object.keys(await readMemory($, dir)).filter((name) => !(name in saved)).map((name) => dir + '/' + name))
+  for (const name of Object.keys(await readMemory($, dir))) {
+    if (!(name in saved)) await $.fs.remove(dir + '/' + name).catch(() => undefined)
+  }
   for (const [name, text] of Object.entries(saved)) await $.fs.write(dir + '/' + name, text)
   // Retire the used backup, so a second undo goes one dream further back
-  const [from, to] = [root + '/' + stamp, root + '/undone-' + stamp]
-  await runJob($, 'rename', from, to)
+  const retired = await retire($, root + '/' + stamp, root + '/undone-' + stamp)
+  const note = 'restored the backup from ' + stamp + (retired ? '' : ', but could not retire it: the next undo restores it again')
   const run = S.runs.findLast((r) => r.stamp === stamp)
-  if (run) finish($, run, { status: 'undone', note: 'restored the backup from ' + stamp })
-  else addRun($, { why: 'undo', status: 'undone', note: 'restored the backup from ' + stamp })
-  $.ui.toast('restored the memory from ' + stamp)
+  if (run) finish($, run, { status: 'undone', note })
+  else addRun($, { why: 'undo', status: 'undone', note })
+  $.ui.toast(retired ? 'restored the memory from ' + stamp : 'restored the memory from ' + stamp + ', but the backup could not be retired')
+}
+
+// $.fs.rename moves one file, not a folder: move each file of the backup,
+// then remove the folder, empty by then. False if any step fails.
+async function retire($, from, to) {
+  try {
+    for (const entry of await $.fs.list(from)) {
+      if (entry.kind === 'file') await $.fs.rename(from + '/' + entry.name, to + '/' + entry.name)
+    }
+    await $.fs.remove(from)
+    return true
+  } catch {
+    return false
+  }
 }
 
 // ---------- evidence from past sessions ----------
@@ -417,6 +613,7 @@ async function transcriptsDir($, dir) {
 
 // What the user typed in one session (not tool results, not slash command plumbing)
 async function sessionText($, path) {
+  /** @type {string[] & { date?: string }} */
   const lines = []
   let date = '?'
   for (const raw of await userRowsOf($, path)) {
@@ -456,8 +653,9 @@ export function suspects(files) {
   const pairs = []
   for (let i = 0; i < names.length; i++) {
     for (let j = i + 1; j < names.length; j++) {
-      const shared = words[names[i]].filter((w) => words[names[j]].includes(w)).length
-      if (shared) pairs.push([shared, names[i], names[j]])
+      const [a, b] = [names[i] ?? '', names[j] ?? '']
+      const shared = (words[a] ?? []).filter((w) => (words[b] ?? []).includes(w)).length
+      if (shared) pairs.push([shared, a, b])
     }
   }
   return [...new Set(pairs.sort((a, b) => b[0] - a[0]).flatMap(([, a, b]) => [a, b]))]
@@ -515,12 +713,15 @@ async function memoryDir($, options) {
   return config + '/projects/' + root.replace(/[^A-Za-z0-9]/g, '-') + '/memory'
 }
 
-// Every .md file in the folder, as { name: text }, and each one's date in `dates`
-async function readMemory($, dir, dates = {}) {
+// Every .md file in the folder, as { name: text }, each one's date in `dates`
+// and the version it stood at in `versions` (stat first, then read, so a
+// write in between shows as a version that no longer stands)
+async function readMemory($, dir, dates = {}, versions = {}) {
   const files = {}
   if (!(await $.fs.exists(dir))) return files
   for (const entry of await $.fs.list(dir)) {
     if (entry.kind !== 'file' || !entry.name.endsWith('.md')) continue
+    versions[entry.name] = (await $.fs.stat(dir + '/' + entry.name).catch(() => ({}))).version
     files[entry.name] = await $.fs.read(dir + '/' + entry.name)
     dates[entry.name] = new Date(entry.mtimeMs).toISOString().slice(0, 10)
   }
@@ -549,15 +750,14 @@ async function userRowsOf($, path) {
 
 // ---------- commands ----------
 
-// Mac and Linux have rm, mv, kill and grep. A native Windows terminal has none
-// of them ($.process.run throws ENOENT, and a `kill` from Git Bash does not
-// know Windows PIDs), and $.fs has no remove or rename. So on Windows
-// PowerShell does each job: every Windows has it, where node is not promised.
-// A path reaches PowerShell in an environment variable, never in the script,
-// so nothing in a path can run as code.
+// Removing and moving files is $.fs.remove and $.fs.rename (2.1.333+). Two
+// jobs still need a command: whether a PID runs, and the user rows of a
+// transcript too big for one read. Mac and Linux have kill and grep. A native
+// Windows terminal has neither ($.process.run throws ENOENT, and a `kill` from
+// Git Bash does not know Windows PIDs), so PowerShell does each there: every
+// Windows has it, where node is not promised. A path reaches PowerShell in an
+// environment variable, never in the script, so nothing in a path can run as code.
 const POWERSHELL = {
-  remove: 'foreach ($p in ($env:DREAM_PASS_ARG -split "`n")) { if ($p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }',
-  rename: 'Move-Item -LiteralPath $env:DREAM_PASS_ARG -Destination $env:DREAM_PASS_TO -ErrorAction Stop',
   alive: 'if (Get-Process -Id $env:DREAM_PASS_ARG -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }',
   // Read with sharing, as Claude Code may be writing the file; print UTF-8.
   // Exit 2 on an error, as grep does, so the caller falls back.
@@ -567,29 +767,22 @@ const POWERSHELL = {
     'while ($null -ne ($l = $r.ReadLine())) { if ($l -match \'"type": ?"user"\') { $b = [Text.Encoding]::UTF8.GetBytes($l + "`n"); $o.Write($b, 0, $b.Length) } } } catch { exit 2 }',
 }
 
-// The argv and env for one job: remove (a list of paths), rename (from, to),
-// alive (a pid: exit 0 while it runs, like `kill -0`) or userRows (a path)
-export function commandFor(isWindows, job, arg, to) {
+// The argv and env for one job: alive (a pid: exit 0 while it runs, like
+// `kill -0`) or userRows (a path)
+export function commandFor(isWindows, job, arg) {
   if (isWindows) {
-    const value = Array.isArray(arg) ? arg.join('\n') : String(arg)
     return [
       ['powershell', '-NoProfile', '-NonInteractive', '-Command', POWERSHELL[job]],
-      { env: { DREAM_PASS_ARG: value, ...(to === undefined ? {} : { DREAM_PASS_TO: to }) } },
+      { env: { DREAM_PASS_ARG: String(arg) } },
     ]
   }
-  if (job === 'remove') return [['rm', '-f', ...arg], {}]
-  if (job === 'rename') return [['mv', arg, to], {}]
   if (job === 'alive') return [['kill', '-0', String(arg)], {}]
   return [['grep', '-E', '"type": ?"user"', arg], {}]
 }
 
-async function runJob($, job, arg, to) {
-  const [argv, init] = commandFor((await $.env.get('OS')) === 'Windows_NT', job, arg, to)
+async function runJob($, job, arg) {
+  const [argv, init] = commandFor((await $.env.get('OS')) === 'Windows_NT', job, arg)
   return $.process.run(argv, init)
-}
-
-async function removeFiles($, paths) {
-  if (paths.length) await runJob($, 'remove', paths)
 }
 
 // Memories, not counting the index
@@ -615,7 +808,8 @@ function finish($, run, fields) {
 export function summary(run) {
   const n = (k) => run.changes.filter((c) => c.kind === k).length
   return n('merged') + ' merged · ' + n('removed') + ' removed · ' + n('rewritten') + ' rewritten' +
-    (n('added') ? ' · ' + n('added') + ' added' : '')
+    (n('added') ? ' · ' + n('added') + ' added' : '') +
+    (n('kept') ? ' · ' + n('kept') + ' kept (changed elsewhere)' : '')
 }
 
 function paneRows() {
@@ -623,8 +817,8 @@ function paneRows() {
   const last = S.runs.findLast((r) => r.status === 'done')
   rows.push({ text: '◆ DREAM PASS' + (last ? '   ' + last.before + ' → ' + last.after + ' memories' : ''), color: 'cyan', bold: true })
   if (!S.runs.length) rows.push({ text: 'No dream yet. Type /dream, or wait for the periodic check.', dim: true })
-  const mark = { merged: '⇢', rewritten: '~', removed: '-', added: '+', links: '~', index: '~' }
-  const color = { merged: 'yellow', rewritten: 'cyan', removed: 'red', added: 'green', links: 'cyan', index: 'cyan' }
+  const mark = { merged: '⇢', rewritten: '~', removed: '-', added: '+', links: '~', index: '~', kept: '=' }
+  const color = { merged: 'yellow', rewritten: 'cyan', removed: 'red', added: 'green', links: 'cyan', index: 'cyan', kept: 'gray' }
   for (const run of [...S.runs].reverse()) {
     const time = new Date(run.at).toTimeString().slice(0, 5)
     rows.push({ text: '' })
