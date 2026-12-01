@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import {
-  commandFor, conversationSince, dropDeadPointers, indexProblems, keywords, originIds, parentDir, parsePlan, redirectLinks,
+  commandFor, conversationSince, isInside, keepListed, dropDeadPointers, indexProblems, keywords, originIds, parentDir, parsePlan, redirectLinks,
   safeName, snippets, summary, suspects, userRows,
 } from '../hooks/register.js'
 
@@ -119,22 +119,51 @@ test('userRows keeps the user rows of a transcript, LF or CRLF, with no grep', a
   expect(userRows('')).toEqual([])
 })
 
-test('Mac and Linux use rm, mv, kill and grep, as before', async () => {
-  expect(commandFor(false, 'remove', ['/m/a.md', '/m/b c.md'])).toEqual([['rm', '-f', '/m/a.md', '/m/b c.md'], {}])
-  expect(commandFor(false, 'rename', '/m/1', '/m/undone-1')).toEqual([['mv', '/m/1', '/m/undone-1'], {}])
+test('the two jobs left for a command: kill -0 and grep on Mac and Linux', async () => {
   expect(commandFor(false, 'alive', 4242)).toEqual([['kill', '-0', '4242'], {}])
   expect(commandFor(false, 'userRows', '/t/s.jsonl')).toEqual([['grep', '-E', '"type": ?"user"', '/t/s.jsonl'], {}])
 })
 
-test('Windows uses PowerShell, with each path in an env var and never in the script', async () => {
-  const paths = ['C:\\m\\a.md', "C:\\m\\b c'; rm -r x.md"]
-  for (const [job, arg, to] of [['remove', paths], ['rename', 'C:\\m\\1', 'C:\\m\\undone-1'], ['alive', 4242], ['userRows', 'C:\\t\\s.jsonl']] as const) {
-    const [argv, init] = commandFor(true, job, arg, to)
+test('Windows uses PowerShell, with the argument in an env var and never in the script', async () => {
+  for (const [job, arg] of [['alive', 4242], ['userRows', "C:\\t\\s'; rm -r x.jsonl"]] as const) {
+    const [argv, init] = commandFor(true, job, arg) as [string[], unknown]
     expect(argv.slice(0, 4)).toEqual(['powershell', '-NoProfile', '-NonInteractive', '-Command'])
     expect(argv[4]).toContain('$env:DREAM_PASS_ARG')
-    for (const p of [paths, arg, to].flat()) if (p !== undefined) expect(argv[4]).not.toContain(String(p))
+    expect(argv[4]).not.toContain(String(arg))
+    expect(init).toEqual({ env: { DREAM_PASS_ARG: String(arg) } })
   }
-  expect(commandFor(true, 'remove', paths)[1]).toEqual({ env: { DREAM_PASS_ARG: paths.join('\n') } })
-  expect(commandFor(true, 'rename', 'C:\\m\\1', 'C:\\m\\undone-1')[1]).toEqual({ env: { DREAM_PASS_ARG: 'C:\\m\\1', DREAM_PASS_TO: 'C:\\m\\undone-1' } })
-  expect(commandFor(true, 'alive', 4242)[1]).toEqual({ env: { DREAM_PASS_ARG: '4242' } })
+})
+
+test('the memory-write guard matches a Windows path with either separator, without case', () => {
+  const dir = 'C:\\Users\\U\\.claude\\projects\\C--p\\memory'
+  expect(isInside('C:\\Users\\U\\.claude\\projects\\C--p\\memory\\x.md', dir)).toBe(true)
+  expect(isInside('c:/users/u/.claude/projects/C--p/memory/x.md', dir)).toBe(true)
+  expect(isInside('C:\\Users\\U\\.claude\\projects\\C--p\\memory-other\\x.md', dir)).toBe(false)
+  expect(isInside('/home/u/.claude/projects/-p/memory/x.md', '/home/u/.claude/projects/-p/memory')).toBe(true)
+  expect(isInside('/home/u/.claude/projects/-p/Memory/x.md', '/home/u/.claude/projects/-p/memory')).toBe(false)
+})
+
+test('parsePlan drops a merge with no source left, and every other edit to a merged file', () => {
+  const files = { 'a.md': memo('a'), 'b.md': memo('b'), 'c.md': memo('c') }
+  const plan = parsePlan(JSON.stringify({
+    merged: [
+      { into: 'a.md', from: ['b.md'], content: 'ab' },
+      { into: 'c.md', from: ['gone.md'], content: 'nothing to merge' },
+    ],
+    rewritten: [{ file: 'b.md', content: 'undo the merge' }, { file: 'c.md', content: 'c2' }],
+    removed: [{ file: 'a.md' }],
+    added: [{ file: 'new.md', content: 'n' }],
+  }), files)!
+  expect(plan.merged.map((m: any) => m.into)).toEqual(['a.md'])
+  expect(plan.rewritten.map((w: any) => w.file)).toEqual(['c.md'])
+  expect(plan.removed).toEqual([])
+  expect(plan.added.map((a: any) => a.file)).toEqual(['new.md'])
+})
+
+test('a memory the new index forgot keeps its old index line; a deleted one does not', () => {
+  const old = '# Feedback\n- [a](a.md) - about a\n- [b](b.md) - about b\n- [c](c.md) - about c\n'
+  const files = { 'MEMORY.md': old, 'a.md': memo('a'), 'c.md': memo('c') }
+  // The plan merged a.md into c.md, but that merge was dropped: a.md is still there
+  expect(keepListed('# Feedback\n- [c](c.md) - a and c\n', old, files)).toBe('# Feedback\n- [c](c.md) - a and c\n- [a](a.md) - about a\n')
+  expect(keepListed('- [a](a.md) - a\n- [c](c.md) - c\n', old, files)).toBe('- [a](a.md) - a\n- [c](c.md) - c\n')
 })
