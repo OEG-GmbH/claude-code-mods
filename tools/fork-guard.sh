@@ -91,4 +91,10 @@ grep -qxF 'export const isHidden = (value: string): boolean => byValue.has(value
 [ "$(grep -cE "^ *test\(['\`]FIGMA-KEYS " "$TESTS")" -ge 12 ] ||
   fail "Tests FIGMA-KEYS fehlen in redact.test.ts"
 
+# secret-box ships the same hook files: the patch must be in both copies, not only in the one checked above
+for f in hooks/redact.ts hooks/detect.ts hooks/figma-keys.ts; do
+  cmp -s "$PLUGIN/$f" "plugins/secret-box/$f" ||
+    fail "plugins/secret-box/$f weicht von $PLUGIN/$f ab"
+done
+
 echo "fork-guard: Fork-Patch vorhanden"
