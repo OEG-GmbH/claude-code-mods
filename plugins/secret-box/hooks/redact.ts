@@ -93,6 +93,11 @@ const PUBLISHES = withValues(
 const CURL = /\bcurl\b/
 const CURL_BODY = /(?:^|[ \t])(?:-[sSvkLiIfgGnNOJ#]*[dFT]|--(?:data[\w-]*|form[\w-]*|json|upload-file)\b)/
 const publishesCommand = (command: string): boolean => PUBLISHES.test(command) || (CURL.test(command) && CURL_BODY.test(command))
+// fork-patch: PowerShell restores too, so glab (glab.exe) and curl.exe with a body publish there as well.
+// PowerShell finds GLAB.EXE in any case; plain `curl` there is Invoke-WebRequest, whose -Body CURL_BODY does not read.
+const PS_GLAB = /\bglab(?:\.exe)?["']?[ \t]+[a-z]/i
+const PS_CURL = /\bcurl(?:\.exe)?\b/i
+const psForkPublishes = (plain: string): boolean => PS_GLAB.test(plain) || (PS_CURL.test(plain) && CURL_BODY.test(plain))
 // PowerShell's own: any case (it finds GIT.EXE), git.exe and gh.exe, and quoted
 // option values with PowerShell's doubled quotes ('O''Brien'), and git or gh given
 // splatted arguments (gh @a), whose subcommand can't be seen.
@@ -174,7 +179,7 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
   on('tool.call', async ($, e, next) => {
     const command = (e as { command?: unknown }).command
     const publishes = typeof command === 'string' && (e.tool === 'Bash' ? publishesCommand(command)
-      : e.tool === 'PowerShell' && (PS_PUBLISHES.test(psPlain(command)) || PS_LAUNCHER.test(psPlain(command))))
+      : e.tool === 'PowerShell' && (PS_PUBLISHES.test(psPlain(command)) || PS_LAUNCHER.test(psPlain(command)) || psForkPublishes(psPlain(command))))
     const isLocal = cfg.restore && cfg.restoreTools.has(e.tool) && !publishes
     // The real values this call was handed. Whatever the tool prints of them
     // comes back hidden, even bare and short, where no detector would fire.
