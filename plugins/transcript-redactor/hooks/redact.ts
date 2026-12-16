@@ -14,12 +14,8 @@ import {
   isLiteralTag,
   SECRET_TAG,
   type WalkState,
-<<<<<<< HEAD
-} from './detect.ts'
-import { figmaLibraryKeys } from './figma-keys.ts'
-=======
 } from './detect'
->>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
+import { figmaLibraryKeys } from './figma-keys.ts'
 
 // transcript-redactor: keeps secrets (and, if asked, email addresses) out of
 // the session transcript. Everything that decides what a secret is lives in
@@ -39,7 +35,6 @@ const SCAN_CAP = 16_000_000
 // are not turned into quoted (LITERAL) ones; the subagent tools always are.
 export type Host = { name: string; liveTools?: readonly string[] }
 
-<<<<<<< HEAD
 // fork-patch(hardening-1, findings 1 and 3): the answer for a call that already ran and whose result cannot be
 // given on. The engine words a deny after a tool that answered without error as "<tool> ran, and a plugin
 // withheld its result: <text>" (type reference of `ToolCallResult.deny`), so a deny is the right shape for it,
@@ -48,23 +43,14 @@ export type Host = { name: string; liveTools?: readonly string[] }
 // when it does not fit, which hands the raw result on: the only answers used here are a deny and, for an
 // error without attached context, the error form the pinned state already used. A hook may not change or
 // drop a context entry a hook below attached (the answer is skipped), so a result with context is a deny too.
-const ranWithheld = <R extends { isError?: boolean; context?: readonly unknown[] }>(r: R, why: string): R => {
-  const msg = `transcript-redactor: ${why}. The call has already run: do not repeat a call that changes something. To read the output, run a read-only call with narrower output (head, grep, offset).`
+const ranWithheld = <R extends { isError?: boolean; context?: readonly unknown[] }>(r: R, name: string, why: string): R => {
+  const msg = `${name}: ${why}. The call has already run: do not repeat a call that changes something. To read the output, run a read-only call with narrower output (head, grep, offset).`
   const hasContext = r.context !== undefined && r.context.length > 0
   if (r.isError && !hasContext) return { isError: true as const, result: msg, text: msg } as unknown as R
   return { deny: msg } as unknown as R
 }
 
-// Tools whose answer carries live placeholders, so they are not turned into
-// quoted (LITERAL) ones: the subagent tools, whose answer holds placeholders
-// the subagent used. A mod built on this one can add its own tool here.
-export const LIVE_TAG_TOOLS = new Set(['Agent', 'Task'])
-
-// The name on the toast and the tool row. A mod built on this one sets its own.
-export const brand = { name: 'transcript-redactor' }
-=======
 const SUBAGENT_TOOLS = ['Agent', 'Task']
->>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
 
 // Attachments that carry text from outside the engine's own prose: a file,
 // a diff of a file, a queued prompt. These get the full scrub, emails too.
@@ -83,18 +69,6 @@ function guard(text: string, next: Budget): void {
 // Its placeholders stay placeholders: a commit message or an issue body that
 // quotes one must not carry the real key off the machine. The whole command
 // is left as written, so a step that needs the key goes in its own call.
-<<<<<<< HEAD
-// fork-patch: glab and curl bodies publish too (GitLab, Jira, Teams webhooks). Any `glab` call counts: glab
-// reads its credentials from its own config, so a restored plaintext is never
-// needed there. `curl` counts only with a body or upload option (-d, --data*,
-// -F, --form*, --json, -T, --upload-file, also glued to the value or inside a
-// short cluster like -sd); `curl -H "Authorization: ..."` still gets the key.
-const PUBLISHES =
-  /\bgit\b(?:[ \t]+-[cC][ \t]+\S+|[ \t]+--?[\w-]+(?:=\S+)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bglab[ \t]+[a-z]|\bgh[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b/
-const CURL = /\bcurl\b/
-const CURL_BODY = /(?:^|[ \t])(?:-[sSvkLiIfgGnNOJ#]*[dFT]|--(?:data[\w-]*|form[\w-]*|json|upload-file)\b)/
-const publishesCommand = (command: string): boolean => PUBLISHES.test(command) || (CURL.test(command) && CURL_BODY.test(command))
-=======
 // git's options that take a separate value (-C dir, --work-tree dir) are skipped
 // with it, as are gh's flags before its subcommand (gh -R owner/repo pr create).
 // A value runs bare characters and quoted parts together (user.name="Jane Doe");
@@ -106,10 +80,19 @@ const withValues = (source: string, value: string, flags?: string): RegExp => {
   let n = 0
   return new RegExp(source.replace(/VALUE/g, () => `(?=(${value}))\\${++n}`), flags)
 }
+// fork-patch: glab and curl bodies publish too (GitLab, Jira, Teams webhooks). Any `glab` call counts: glab
+// reads its credentials from its own config, so a restored plaintext is never
+// needed there. `curl` counts only with a body or upload option (-d, --data*,
+// -F, --form*, --json, -T, --upload-file, also glued to the value or inside a
+// short cluster like -sd); `curl -H "Authorization: ..."` still gets the key.
+// Bash only, as before the upstream PowerShell guard: PS_PUBLISHES below is upstream's as written.
 const PUBLISHES = withValues(
-  String.raw`\bgit\b(?:[ \t]+(?:-[cC]|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+VALUE|[ \t]+-(?!(?:[cC]|-git-dir|-work-tree|-namespace|-super-prefix)(?![\w=-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:[ \t]+(?:-R[ \t]*|--repo(?:[ \t]+|=))VALUE|[ \t]+-(?!R|-repo(?![\w-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b`,
+  String.raw`\bgit\b(?:[ \t]+(?:-[cC]|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+VALUE|[ \t]+-(?!(?:[cC]|-git-dir|-work-tree|-namespace|-super-prefix)(?![\w=-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bglab[ \t]+[a-z]|\bgh(?:[ \t]+(?:-R[ \t]*|--repo(?:[ \t]+|=))VALUE|[ \t]+-(?!R|-repo(?![\w-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b`,
   BASH_VALUE,
 )
+const CURL = /\bcurl\b/
+const CURL_BODY = /(?:^|[ \t])(?:-[sSvkLiIfgGnNOJ#]*[dFT]|--(?:data[\w-]*|form[\w-]*|json|upload-file)\b)/
+const publishesCommand = (command: string): boolean => PUBLISHES.test(command) || (CURL.test(command) && CURL_BODY.test(command))
 // PowerShell's own: any case (it finds GIT.EXE), git.exe and gh.exe, and quoted
 // option values with PowerShell's doubled quotes ('O''Brien'), and git or gh given
 // splatted arguments (gh @a), whose subcommand can't be seen.
@@ -122,7 +105,6 @@ const PS_PUBLISHES = withValues(
 // A PowerShell command starting a process (Start-Process, or saps and start as
 // a command) keeps placeholders: what it runs may be known only at runtime
 const PS_LAUNCHER = /start-process|(?:^|[;&|{(]|\$[\w:]+[ \t]*=)[ \t]*(?:saps|start)(?![\w-])/im
->>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
 
 // A restored value goes into Bash as shell source. One holding any of these
 // (quotes, $, backticks, separators, globs) could run as code there, so it is
@@ -191,12 +173,8 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
   //    result, the text the model reads and any attached context are scanned.
   on('tool.call', async ($, e, next) => {
     const command = (e as { command?: unknown }).command
-<<<<<<< HEAD
-    const publishes = e.tool === 'Bash' && typeof command === 'string' && publishesCommand(command)
-=======
-    const publishes = typeof command === 'string' && (e.tool === 'Bash' ? PUBLISHES.test(command)
+    const publishes = typeof command === 'string' && (e.tool === 'Bash' ? publishesCommand(command)
       : e.tool === 'PowerShell' && (PS_PUBLISHES.test(psPlain(command)) || PS_LAUNCHER.test(psPlain(command))))
->>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
     const isLocal = cfg.restore && cfg.restoreTools.has(e.tool) && !publishes
     // The real values this call was handed. Whatever the tool prints of them
     // comes back hidden, even bare and short, where no detector would fire.
@@ -256,16 +234,10 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     // fork-patch(hardening-1, finding 1): a part of the result could not be walked (too deep, or not plain data).
     // It may hold a secret the scan never saw, with or without a hit elsewhere, so the whole result is
     // withheld. It used to be withheld only after a hit.
-    if (st.incomplete) return ranWithheld(r, 'its result was withheld, a part of it cannot be scanned (too deep, or not plain data)')
+    if (st.incomplete) return ranWithheld(r, host.name, 'its result was withheld, a part of it cannot be scanned (too deep, or not plain data)')
     if (tags.size === 0) return r
-<<<<<<< HEAD
     // The context a tool attaches cannot be rewritten (see ranWithheld): a secret in it means the call is withheld.
-    if (value.context?.some((c, i) => c !== r.context![i])) return ranWithheld(r, 'its result was withheld, context attached to it holds a secret and context cannot be rewritten')
-=======
-    // Something was hidden, and part of the result could not be rewritten:
-    // that part may hold the same secret, so the whole result is withheld.
-    if (st.incomplete) return { deny: `${host.name}: a secret sits in a part of this result it cannot rewrite (too deep, or not plain data). Narrow the call and retry.` }
->>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
+    if (value.context?.some((c, i) => c !== r.context![i])) return ranWithheld(r, host.name, 'its result was withheld, context attached to it holds a secret and context cannot be rewritten')
 
     const n = countHidden(tags)
     if (cfg.notify && n > 0) $.ui.notice(e.tool_use_id, `${host.name}: hid ${n} value(s)`)
@@ -277,8 +249,8 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     if (!next.called) return { deny: WITHHELD }
     const r = await next(e)
     // Beneath refused or ended the call, and its message could not be scanned. Whether it ran is not known here.
-    if (r.deny !== undefined) return { deny: 'transcript-redactor: a hook beneath refused or ended this call, and its message could not be scanned, so it was withheld. Whether the call ran is not known: check its effect before you repeat it.' }
-    return ranWithheld(r, 'its result was withheld, the scan could not finish (too large or out of time)')
+    if (r.deny !== undefined) return { deny: `${host.name}: a hook beneath refused or ended this call, and its message could not be scanned, so it was withheld. Whether the call ran is not known: check its effect before you repeat it.` }
+    return ranWithheld(r, host.name, 'its result was withheld, the scan could not finish (too large or out of time)')
   })
 
   // 3. The blocks attached to the first message (CLAUDE.md and friends).

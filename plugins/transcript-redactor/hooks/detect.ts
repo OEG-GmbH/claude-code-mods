@@ -114,19 +114,10 @@ export function keepSecret(value: string): string {
   return tag
 }
 
-<<<<<<< HEAD
 // fork-patch(figma-keys): whether exactly this value has been hidden this session. The echo rule below finds
 // only the distinctive ones again, so a caller that exempts a value asks here first.
 export const isHidden = (value: string): boolean => byValue.has(value)
 
-// How many times a value has been hidden this session. A hook reads it before
-// and after a scrub to learn whether anything changed.
-export function hiddenCount(): number {
-  return hidden
-}
-
-=======
->>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
 // Runs `fn` and hands back every placeholder it minted or reused, so a hook
 // can count the values it hid without counting one value twice.
 export function collect<T>(fn: () => T): { value: T; tags: Set<string> } {

@@ -1,11 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "transcript-redactor",
-<<<<<<< HEAD
-  "version": "0.5.3-fork.3",
-=======
-  "version": "0.5.5",
->>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
+  "version": "0.5.5-fork.1",
   "description": "Keeps secrets and email addresses out of the session transcript: swaps each one for a stable placeholder on the way in, and puts the real value back on the way into a tool call",
   "author": {
     "name": "Ray Amjad",

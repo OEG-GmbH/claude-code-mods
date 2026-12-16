@@ -3,6 +3,9 @@ import {
   makeConfig,
   scrubSecrets,
   scrubPii,
+  scrubField,
+  isSecretField,
+  isHidden,
   restore,
   mint,
   walk,
@@ -12,6 +15,7 @@ import {
   SECRET_TAG,
   type WalkState,
 } from './detect'
+import { figmaLibraryKeys } from './figma-keys.ts'
 
 // transcript-redactor: keeps secrets (and, if asked, email addresses) out of
 // the session transcript. Everything that decides what a secret is lives in
@@ -30,6 +34,21 @@ const SCAN_CAP = 16_000_000
 // `liveTools` are its own tools whose answer carries live placeholders, so they
 // are not turned into quoted (LITERAL) ones; the subagent tools always are.
 export type Host = { name: string; liveTools?: readonly string[] }
+
+// fork-patch(hardening-1, findings 1 and 3): the answer for a call that already ran and whose result cannot be
+// given on. The engine words a deny after a tool that answered without error as "<tool> ran, and a plugin
+// withheld its result: <text>" (type reference of `ToolCallResult.deny`), so a deny is the right shape for it,
+// and the text must not tell the model to repeat the call ("Narrow the call and retry" did, and a repeated
+// write runs twice). A hook answer of another shape is checked against the tool's output schema and skipped
+// when it does not fit, which hands the raw result on: the only answers used here are a deny and, for an
+// error without attached context, the error form the pinned state already used. A hook may not change or
+// drop a context entry a hook below attached (the answer is skipped), so a result with context is a deny too.
+const ranWithheld = <R extends { isError?: boolean; context?: readonly unknown[] }>(r: R, name: string, why: string): R => {
+  const msg = `${name}: ${why}. The call has already run: do not repeat a call that changes something. To read the output, run a read-only call with narrower output (head, grep, offset).`
+  const hasContext = r.context !== undefined && r.context.length > 0
+  if (r.isError && !hasContext) return { isError: true as const, result: msg, text: msg } as unknown as R
+  return { deny: msg } as unknown as R
+}
 
 const SUBAGENT_TOOLS = ['Agent', 'Task']
 
@@ -61,10 +80,19 @@ const withValues = (source: string, value: string, flags?: string): RegExp => {
   let n = 0
   return new RegExp(source.replace(/VALUE/g, () => `(?=(${value}))\\${++n}`), flags)
 }
+// fork-patch: glab and curl bodies publish too (GitLab, Jira, Teams webhooks). Any `glab` call counts: glab
+// reads its credentials from its own config, so a restored plaintext is never
+// needed there. `curl` counts only with a body or upload option (-d, --data*,
+// -F, --form*, --json, -T, --upload-file, also glued to the value or inside a
+// short cluster like -sd); `curl -H "Authorization: ..."` still gets the key.
+// Bash only, as before the upstream PowerShell guard: PS_PUBLISHES below is upstream's as written.
 const PUBLISHES = withValues(
-  String.raw`\bgit\b(?:[ \t]+(?:-[cC]|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+VALUE|[ \t]+-(?!(?:[cC]|-git-dir|-work-tree|-namespace|-super-prefix)(?![\w=-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:[ \t]+(?:-R[ \t]*|--repo(?:[ \t]+|=))VALUE|[ \t]+-(?!R|-repo(?![\w-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b`,
+  String.raw`\bgit\b(?:[ \t]+(?:-[cC]|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+VALUE|[ \t]+-(?!(?:[cC]|-git-dir|-work-tree|-namespace|-super-prefix)(?![\w=-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bglab[ \t]+[a-z]|\bgh(?:[ \t]+(?:-R[ \t]*|--repo(?:[ \t]+|=))VALUE|[ \t]+-(?!R|-repo(?![\w-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b`,
   BASH_VALUE,
 )
+const CURL = /\bcurl\b/
+const CURL_BODY = /(?:^|[ \t])(?:-[sSvkLiIfgGnNOJ#]*[dFT]|--(?:data[\w-]*|form[\w-]*|json|upload-file)\b)/
+const publishesCommand = (command: string): boolean => PUBLISHES.test(command) || (CURL.test(command) && CURL_BODY.test(command))
 // PowerShell's own: any case (it finds GIT.EXE), git.exe and gh.exe, and quoted
 // option values with PowerShell's doubled quotes ('O''Brien'), and git or gh given
 // splatted arguments (gh @a), whose subcommand can't be seen.
@@ -108,9 +136,11 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
   const WITHHELD = `${host.name} could not scan this result in time, so it was withheld. Narrow the output (head, grep, offset) and retry.`
   const BLOCK_WITHHELD = `[${host.name} withheld this text: the scan failed]`
 
-  const scrub = (text: string): string => {
+  // `field` is the name of the field a string of a structured result sits in; `''` for plain text.
+  // `use` is the config of one call, when that call exempts values of its own.
+  const scrub = (text: string, field = '', use = cfg): string => {
     let out = text
-    if (cfg.secrets) out = scrubSecrets(out, cfg)
+    if (cfg.secrets) out = scrubField(field, out, use)
     if (cfg.pii) out = scrubPii(out, cfg)
     return out
   }
@@ -143,7 +173,7 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
   //    result, the text the model reads and any attached context are scanned.
   on('tool.call', async ($, e, next) => {
     const command = (e as { command?: unknown }).command
-    const publishes = typeof command === 'string' && (e.tool === 'Bash' ? PUBLISHES.test(command)
+    const publishes = typeof command === 'string' && (e.tool === 'Bash' ? publishesCommand(command)
       : e.tool === 'PowerShell' && (PS_PUBLISHES.test(psPlain(command)) || PS_LAUNCHER.test(psPlain(command))))
     const isLocal = cfg.restore && cfg.restoreTools.has(e.tool) && !publishes
     // The real values this call was handed. Whatever the tool prints of them
@@ -179,24 +209,35 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     const escape = !liveTools.has(e.tool)
     const st: WalkState = { incomplete: false }
     // The result and the text often hold the same string: scan it once.
-    const memo = new Map<string, string>()
-    const clean = (s: string): string => {
+    // A string under a field named like a secret is judged by that name (fork-patch hardening-1), so it is cached per
+    // name: one map per name, so no string can ever collide with another name's entry.
+    const memos = new Map<string, Map<string, string>>()
+    // fork-patch(figma-keys): the library keys of a Figma search answer are exempt in this one result.
+    const keys = cfg.secrets && !r.isError ? figmaLibraryKeys(e.tool, r.result, (s) => guard(s, next)).filter((k) => !isHidden(k)) : []
+    const use = keys.length === 0 ? cfg : { ...cfg, allow: new Set([...cfg.allow, ...keys]) }
+    const clean = (s: string, field = ''): string => {
+      const name = cfg.secrets && isSecretField(field) ? field : ''
+      let memo = memos.get(name)
+      if (!memo) memos.set(name, (memo = new Map()))
       const done = memo.get(s)
       if (done !== undefined) return done
       guard(s, next)
-      const out = rehideHanded(scrub(escape ? escapeLiteralTags(s) : s))
+      const out = rehideHanded(scrub(escape ? escapeLiteralTags(s) : s, name, use))
       memo.set(s, out)
       return out
     }
     const { value, tags } = collect(() => ({
       result: walk(r.result, clean, st),
       text: r.text === undefined ? undefined : clean(r.text),
-      context: r.context?.map(clean),
+      context: r.context?.map((c) => clean(c)),
     }))
+    // fork-patch(hardening-1, finding 1): a part of the result could not be walked (too deep, or not plain data).
+    // It may hold a secret the scan never saw, with or without a hit elsewhere, so the whole result is
+    // withheld. It used to be withheld only after a hit.
+    if (st.incomplete) return ranWithheld(r, host.name, 'its result was withheld, a part of it cannot be scanned (too deep, or not plain data)')
     if (tags.size === 0) return r
-    // Something was hidden, and part of the result could not be rewritten:
-    // that part may hold the same secret, so the whole result is withheld.
-    if (st.incomplete) return { deny: `${host.name}: a secret sits in a part of this result it cannot rewrite (too deep, or not plain data). Narrow the call and retry.` }
+    // The context a tool attaches cannot be rewritten (see ranWithheld): a secret in it means the call is withheld.
+    if (value.context?.some((c, i) => c !== r.context![i])) return ranWithheld(r, host.name, 'its result was withheld, context attached to it holds a secret and context cannot be rewritten')
 
     const n = countHidden(tags)
     if (cfg.notify && n > 0) $.ui.notice(e.tool_use_id, `${host.name}: hid ${n} value(s)`)
@@ -207,9 +248,9 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     // Nothing ran yet: refuse the call. The tool answered: withhold it.
     if (!next.called) return { deny: WITHHELD }
     const r = await next(e)
-    if (r.deny !== undefined) return { deny: WITHHELD }
-    if (r.isError) return { isError: true as const, result: WITHHELD, text: WITHHELD }
-    return { deny: WITHHELD }
+    // Beneath refused or ended the call, and its message could not be scanned. Whether it ran is not known here.
+    if (r.deny !== undefined) return { deny: `${host.name}: a hook beneath refused or ended this call, and its message could not be scanned, so it was withheld. Whether the call ran is not known: check its effect before you repeat it.` }
+    return ranWithheld(r, host.name, 'its result was withheld, the scan could not finish (too large or out of time)')
   })
 
   // 3. The blocks attached to the first message (CLAUDE.md and friends).
