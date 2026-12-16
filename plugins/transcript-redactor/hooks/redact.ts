@@ -11,9 +11,15 @@ import {
   walk,
   collect,
   escapeLiteralTags,
+  isLiteralTag,
+  SECRET_TAG,
   type WalkState,
+<<<<<<< HEAD
 } from './detect.ts'
 import { figmaLibraryKeys } from './figma-keys.ts'
+=======
+} from './detect'
+>>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
 
 // transcript-redactor: keeps secrets (and, if asked, email addresses) out of
 // the session transcript. Everything that decides what a secret is lives in
@@ -28,10 +34,12 @@ import { figmaLibraryKeys } from './figma-keys.ts'
 // hook's 10 s budget. It is withheld rather than passed on unscanned.
 const SCAN_CAP = 16_000_000
 
-const WITHHELD =
-  'transcript-redactor could not scan this result in time, so it was withheld. Narrow the output (head, grep, offset) and retry.'
-const BLOCK_WITHHELD = '[transcript-redactor withheld this text: the scan failed]'
+// The mod running these hooks. `name` goes on every message the user sees.
+// `liveTools` are its own tools whose answer carries live placeholders, so they
+// are not turned into quoted (LITERAL) ones; the subagent tools always are.
+export type Host = { name: string; liveTools?: readonly string[] }
 
+<<<<<<< HEAD
 // fork-patch(hardening-1, findings 1 and 3): the answer for a call that already ran and whose result cannot be
 // given on. The engine words a deny after a tool that answered without error as "<tool> ran, and a plugin
 // withheld its result: <text>" (type reference of `ToolCallResult.deny`), so a deny is the right shape for it,
@@ -54,6 +62,9 @@ export const LIVE_TAG_TOOLS = new Set(['Agent', 'Task'])
 
 // The name on the toast and the tool row. A mod built on this one sets its own.
 export const brand = { name: 'transcript-redactor' }
+=======
+const SUBAGENT_TOOLS = ['Agent', 'Task']
+>>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
 
 // Attachments that carry text from outside the engine's own prose: a file,
 // a diff of a file, a queued prompt. These get the full scrub, emails too.
@@ -63,15 +74,16 @@ type Budget = { budget: { remainingMs: number } }
 
 // Throws before a scan that cannot finish: the `.catch` then withholds.
 function guard(text: string, next: Budget): void {
-  if (text.length > SCAN_CAP) throw new Error('transcript-redactor: text too large to scan')
+  if (text.length > SCAN_CAP) throw new Error('text too large to scan')
   const needMs = 300 + text.length / 4000
-  if (next.budget.remainingMs < needMs) throw new Error('transcript-redactor: out of time')
+  if (next.budget.remainingMs < needMs) throw new Error('out of time')
 }
 
 // A Bash command that writes text into git history or posts it to GitHub.
 // Its placeholders stay placeholders: a commit message or an issue body that
 // quotes one must not carry the real key off the machine. The whole command
 // is left as written, so a step that needs the key goes in its own call.
+<<<<<<< HEAD
 // fork-patch: glab and curl bodies publish too (GitLab, Jira, Teams webhooks). Any `glab` call counts: glab
 // reads its credentials from its own config, so a restored plaintext is never
 // needed there. `curl` counts only with a body or upload option (-d, --data*,
@@ -82,11 +94,48 @@ const PUBLISHES =
 const CURL = /\bcurl\b/
 const CURL_BODY = /(?:^|[ \t])(?:-[sSvkLiIfgGnNOJ#]*[dFT]|--(?:data[\w-]*|form[\w-]*|json|upload-file)\b)/
 const publishesCommand = (command: string): boolean => PUBLISHES.test(command) || (CURL.test(command) && CURL_BODY.test(command))
+=======
+// git's options that take a separate value (-C dir, --work-tree dir) are skipped
+// with it, as are gh's flags before its subcommand (gh -R owner/repo pr create).
+// A value runs bare characters and quoted parts together (user.name="Jane Doe");
+// a quote left open counts as a bare character. Each value is matched once,
+// as (?>...) would, and a flag that takes a value is never read as one that
+// doesn't, so a long run of flags can't make the match backtrack for ever.
+const BASH_VALUE = String.raw`(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*'|["'\\])+`
+const withValues = (source: string, value: string, flags?: string): RegExp => {
+  let n = 0
+  return new RegExp(source.replace(/VALUE/g, () => `(?=(${value}))\\${++n}`), flags)
+}
+const PUBLISHES = withValues(
+  String.raw`\bgit\b(?:[ \t]+(?:-[cC]|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+VALUE|[ \t]+-(?!(?:[cC]|-git-dir|-work-tree|-namespace|-super-prefix)(?![\w=-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:[ \t]+(?:-R[ \t]*|--repo(?:[ \t]+|=))VALUE|[ \t]+-(?!R|-repo(?![\w-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b`,
+  BASH_VALUE,
+)
+// PowerShell's own: any case (it finds GIT.EXE), git.exe and gh.exe, and quoted
+// option values with PowerShell's doubled quotes ('O''Brien'), and git or gh given
+// splatted arguments (gh @a), whose subcommand can't be seen.
+const PS_VALUE = String.raw`(?:[^\s"']|"(?:[^"]|"")*"|'(?:[^']|'')*'|["'])+`
+const PS_PUBLISHES = withValues(
+  String.raw`\bgit(?:\.exe)?\b["']?(?:[ \t]+(?:-c|--(?:git-dir|work-tree|namespace|super-prefix))[ \t]+VALUE|[ \t]+-(?!(?:c|-git-dir|-work-tree|-namespace|-super-prefix)(?![\w=-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:commit|tag|notes|send-email)\b|\bgh(?:\.exe)?\b["']?(?:[ \t]+(?:-R[ \t]*|--repo(?:[ \t]+|=))VALUE|[ \t]+-(?!R|-repo(?![\w-]))[\w-]+(?:=VALUE)?)*[ \t]+(?:issue|pr|release|gist|discussion|api|repo[ \t]+(?:create|edit))\b|(?<![\w.-])(?:git|gh)(?:\.exe)?(?![\w+.-])["']?(?:(?:"[^"\n]*"|'[^'\n]*'|[^;|&\n"'])*?[ \t]@|[ \t]+\$)\w`,
+  PS_VALUE,
+  'i',
+)
+// A PowerShell command starting a process (Start-Process, or saps and start as
+// a command) keeps placeholders: what it runs may be known only at runtime
+const PS_LAUNCHER = /start-process|(?:^|[;&|{(]|\$[\w:]+[ \t]*=)[ \t]*(?:saps|start)(?![\w-])/im
+>>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
 
 // A restored value goes into Bash as shell source. One holding any of these
 // (quotes, $, backticks, separators, globs) could run as code there, so it is
 // never put into a command. Most keys are letters, digits and -_.+/=:
 const SHELL_ACTIVE = /[\s$`"'\\;&|<>()*?[\]{}#~]|[\x00-\x1f\x7f]/
+// PowerShell also reads , (an array), @ (splatting, here-strings) and the
+// typographic quotes as quote marks
+const POWERSHELL_ACTIVE = /[,@\u2018-\u201E]/
+const SHELLS = new Set(['Bash', 'PowerShell'])
+// A PowerShell command with its ` line breaks joined and a lone --% (stop
+// parsing) dropped, as the program it starts sees them. For matching only.
+export const psPlain = (command: string): string =>
+  command.replace(/`\r?\n/g, ' ').replace(/(^|\s)--%(?=\s|$)/g, '$1')
 
 // @-mentioned files the engine attaches as media or a page reference, never
 // as text. When one is too large for $.fs.read it holds no text to check.
@@ -97,8 +146,13 @@ function looksBinary(text: string): boolean {
   return head.includes('\u0000') || (head.match(/�/g)?.length ?? 0) > 8
 }
 
-export const register: Register = (on, options) => {
+export const register: Register = (on, options) => redact(on, options, { name: 'transcript-redactor' })
+
+export function redact(on: Parameters<Register>[0], options: Parameters<Register>[1], host: Host): void {
   const cfg = makeConfig(options as Record<string, unknown>)
+  const liveTools = new Set([...SUBAGENT_TOOLS, ...(host.liveTools ?? [])])
+  const WITHHELD = `${host.name} could not scan this result in time, so it was withheld. Narrow the output (head, grep, offset) and retry.`
+  const BLOCK_WITHHELD = `[${host.name} withheld this text: the scan failed]`
 
   // `field` is the name of the field a string of a structured result sits in; `''` for plain text.
   // `use` is the config of one call, when that call exempts values of its own.
@@ -113,7 +167,7 @@ export const register: Register = (on, options) => {
   let warnedHosts = cfg.allowUrlRejected.length === 0
 
   // Counts the values hidden, not the placeholders that stand for quoted text.
-  const countHidden = (tags: Set<string>): number => [...tags].filter((t) => !t.startsWith('[REDACTED-LITERAL-')).length
+  const countHidden = (tags: Set<string>): number => [...tags].filter((t) => !isLiteralTag(t)).length
 
   // 1. What the user types. A pasted key never reaches the model as itself,
   //    and neither does the context a hook above attached to the prompt.
@@ -125,19 +179,24 @@ export const register: Register = (on, options) => {
     const n = countHidden(tags)
     if (!warnedHosts) {
       warnedHosts = true
-      $.ui.toast(`${brand.name}: allowUrlHosts ignored ${cfg.allowUrlRejected.join(', ')} (not a host name)`)
+      $.ui.toast(`${host.name}: allowUrlHosts ignored ${cfg.allowUrlRejected.join(', ')} (not a host name)`)
     }
-    if (n > 0 && cfg.notify) $.ui.toast(`${brand.name}: hid ${n} value(s) from the prompt`)
+    if (n > 0 && cfg.notify) $.ui.toast(`${host.name}: hid ${n} value(s) from the prompt`)
     if (tags.size === 0) return next(e)
     return next({ ...e, text: value.text, ...(value.context ? { context: value.context } : {}) })
-  }).catch(($, e, next) => (next.called ? next(e) : { drop: 'transcript-redactor failed to scan this prompt, so it was not sent.' }))
+  }).catch(($, e, next) => (next.called ? next(e) : { drop: `${host.name} failed to scan this prompt, so it was not sent.` }))
 
   // 2. Every tool call. On the way in, a placeholder becomes its real value,
   //    but only for a tool that runs on this machine. On the way out, the
   //    result, the text the model reads and any attached context are scanned.
   on('tool.call', async ($, e, next) => {
     const command = (e as { command?: unknown }).command
+<<<<<<< HEAD
     const publishes = e.tool === 'Bash' && typeof command === 'string' && publishesCommand(command)
+=======
+    const publishes = typeof command === 'string' && (e.tool === 'Bash' ? PUBLISHES.test(command)
+      : e.tool === 'PowerShell' && (PS_PUBLISHES.test(psPlain(command)) || PS_LAUNCHER.test(psPlain(command))))
+>>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
     const isLocal = cfg.restore && cfg.restoreTools.has(e.tool) && !publishes
     // The real values this call was handed. Whatever the tool prints of them
     // comes back hidden, even bare and short, where no detector would fire.
@@ -145,7 +204,7 @@ export const register: Register = (on, options) => {
     const restoreTracked = (s: string): string =>
       restore(s) === s
         ? s
-        : s.replace(/\[REDACTED-SECRET-[0-9a-f]{8}\]/g, (t) => {
+        : s.replace(SECRET_TAG, (t) => {
             const v = restore(t)
             if (v !== t) handed.add(v)
             return v
@@ -156,9 +215,9 @@ export const register: Register = (on, options) => {
       return out
     }
     const input = isLocal ? (walk({ ...e }, restoreTracked) as typeof e) : e
-    if (e.tool === 'Bash' && [...handed].some((v) => SHELL_ACTIVE.test(v))) {
+    if (SHELLS.has(e.tool) && [...handed].some((v) => SHELL_ACTIVE.test(v) || (e.tool === 'PowerShell' && POWERSHELL_ACTIVE.test(v)))) {
       return {
-        deny: `${brand.name}: a secret in this command holds shell characters, so its real value was not put into Bash, where it could run as code. Write it to a file with the Write tool and have the command read that file instead.`,
+        deny: `${host.name}: a secret in this command holds shell characters, so its real value was not put into ${e.tool}, where it could run as code. Write it to a file with the Write tool and have the command read that file instead.`,
       }
     }
     const r = await next(input)
@@ -169,7 +228,7 @@ export const register: Register = (on, options) => {
       return d.tags.size === 0 ? r : { deny: d.value }
     }
 
-    const escape = !LIVE_TAG_TOOLS.has(e.tool)
+    const escape = !liveTools.has(e.tool)
     const st: WalkState = { incomplete: false }
     // The result and the text often hold the same string: scan it once.
     // A string under a field named like a secret is judged by that name (fork-patch hardening-1), so it is cached per
@@ -199,11 +258,17 @@ export const register: Register = (on, options) => {
     // withheld. It used to be withheld only after a hit.
     if (st.incomplete) return ranWithheld(r, 'its result was withheld, a part of it cannot be scanned (too deep, or not plain data)')
     if (tags.size === 0) return r
+<<<<<<< HEAD
     // The context a tool attaches cannot be rewritten (see ranWithheld): a secret in it means the call is withheld.
     if (value.context?.some((c, i) => c !== r.context![i])) return ranWithheld(r, 'its result was withheld, context attached to it holds a secret and context cannot be rewritten')
+=======
+    // Something was hidden, and part of the result could not be rewritten:
+    // that part may hold the same secret, so the whole result is withheld.
+    if (st.incomplete) return { deny: `${host.name}: a secret sits in a part of this result it cannot rewrite (too deep, or not plain data). Narrow the call and retry.` }
+>>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
 
     const n = countHidden(tags)
-    if (cfg.notify && n > 0) $.ui.notice(e.tool_use_id, `${brand.name}: hid ${n} value(s)`)
+    if (cfg.notify && n > 0) $.ui.notice(e.tool_use_id, `${host.name}: hid ${n} value(s)`)
     const context = value.context ? { context: value.context } : {}
     if (r.isError) return { isError: true as const, result: value.result, text: value.text, ...context }
     return { result: value.result, ...context } as typeof r
@@ -228,7 +293,7 @@ export const register: Register = (on, options) => {
     })
     // The raw files behind a rewritten CLAUDE.md would carry the key on to
     // the hooks above, so they are left out once any block changed.
-    if (blocks.every((b, i) => b.text === r.blocks[i].text)) return r
+    if (blocks.every((b, i) => b.text === r.blocks[i]?.text)) return r
     return { blocks }
   }).catch(async ($, e, next) => {
     // Keep the blocks, so the model sees that something was held back.
@@ -267,14 +332,14 @@ export const register: Register = (on, options) => {
       // but unreadable (too large, say) cannot be checked, so it is refused.
       if (!(await $.fs.exists(e.path))) return next(e)
       if (MEDIA_FILE.test(e.path)) return next(e)
-      return { deny: 'transcript-redactor: could not check this file for secrets; ask Claude to Read it instead' }
+      return { deny: `${host.name}: could not check this file for secrets; ask Claude to Read it instead` }
     }
     if (looksBinary(text)) return next(e)
     guard(text, next)
     const { tags } = collect(() => scrubSecrets(text, cfg))
-    if (tags.size > 0) return { deny: 'transcript-redactor: this file holds a secret; ask Claude to Read it instead, so the value is replaced by a placeholder' }
+    if (tags.size > 0) return { deny: `${host.name}: this file holds a secret; ask Claude to Read it instead, so the value is replaced by a placeholder` }
     return next(e)
-  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'transcript-redactor: could not check this file for secrets' }))
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: `${host.name}: could not check this file for secrets` }))
 
   // 6. A subagent's task. The model only ever holds placeholders, and the
   //    Agent tool gets no restore, so this is a second layer: a value that
@@ -287,11 +352,11 @@ export const register: Register = (on, options) => {
       guard(e.prompt, next)
       const { tags } = collect(() => secretsOnly(e.prompt))
       if (tags.size === 0) return next(e)
-      return { deny: "transcript-redactor: this workflow agent's prompt holds a secret, and a workflow prompt cannot be rewritten. Pass the value by a file or an env var instead." }
+      return { deny: `${host.name}: this workflow agent's prompt holds a secret, and a workflow prompt cannot be rewritten. Pass the value by a file or an env var instead.` }
     }
     guard(e.prompt, next)
     const prompt = secretsOnly(e.prompt)
     const description = secretsOnly(e.description)
     return prompt === e.prompt && description === e.description ? next(e) : next({ ...e, prompt, description })
-  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'transcript-redactor failed to scan this task, so the subagent was not started.' }))
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: `${host.name} failed to scan this task, so the subagent was not started.` }))
 }

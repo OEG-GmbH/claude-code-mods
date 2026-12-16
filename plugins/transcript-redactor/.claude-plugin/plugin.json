@@ -1,7 +1,11 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "transcript-redactor",
+<<<<<<< HEAD
   "version": "0.5.3-fork.3",
+=======
+  "version": "0.5.5",
+>>>>>>> 7d1755256199d0903c3d13009f0d2dd9fb729b6b
   "description": "Keeps secrets and email addresses out of the session transcript: swaps each one for a stable placeholder on the way in, and puts the real value back on the way into a tool call",
   "author": {
     "name": "Ray Amjad",
@@ -42,7 +46,7 @@
       "type": "string",
       "title": "Tools that get real values",
       "description": "Tools that run on this machine and may receive the real value behind a placeholder, separated by commas. Never list a tool that sends its input to another model or the network (Agent, WebFetch, WebSearch)",
-      "default": "Bash,Write,Edit,MultiEdit,NotebookEdit"
+      "default": "Bash,PowerShell,Glob,Grep,Read,Write,Edit,MultiEdit,NotebookEdit"
     },
     "notify": {
       "type": "boolean",
