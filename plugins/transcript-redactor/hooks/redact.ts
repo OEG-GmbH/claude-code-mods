@@ -93,11 +93,16 @@ const PUBLISHES = withValues(
 const CURL = /\bcurl\b/
 const CURL_BODY = /(?:^|[ \t])(?:-[sSvkLiIfgGnNOJ#]*[dFT]|--(?:data[\w-]*|form[\w-]*|json|upload-file)\b)/
 const publishesCommand = (command: string): boolean => PUBLISHES.test(command) || (CURL.test(command) && CURL_BODY.test(command))
-// fork-patch: PowerShell restores too, so glab (glab.exe) and curl.exe with a body publish there as well.
-// PowerShell finds GLAB.EXE in any case; plain `curl` there is Invoke-WebRequest, whose -Body CURL_BODY does not read.
-const PS_GLAB = /\bglab(?:\.exe)?["']?[ \t]+[a-z]/i
-const PS_CURL = /\bcurl(?:\.exe)?\b/i
-const psForkPublishes = (plain: string): boolean => PS_GLAB.test(plain) || (PS_CURL.test(plain) && CURL_BODY.test(plain))
+// fork-patch: PowerShell restores too, so glab (glab.exe) and curl (curl.exe) with a body publish there as well,
+// and so do both given splatted arguments (glab @a), whose options can't be seen. PowerShell finds GLAB.EXE in
+// any case. Only the curl command's own segment is read, up to the next pipe or statement, and a short body
+// option must end there (-d "x", -d'x', not -TimeoutSec or a later Out-File -FilePath). In Windows PowerShell
+// `curl` is Invoke-WebRequest, whose -Body is not read here.
+const PS_GLAB = /\bglab(?:\.exe)?["']?[ \t]+(?:[a-z]|@\w)/i
+const PS_CURL_SEGMENT = /\bcurl(?:\.exe)?\b["']?([^|;\n]*)/gi
+const PS_CURL_BODY = /(?:^|[ \t])(?:-[sSvkLiIfgGnNOJ#]*[dFT](?![A-Za-z])|--(?:data[\w-]*|form[\w-]*|json|upload-file)\b|@\w)/
+const psForkPublishes = (plain: string): boolean =>
+  PS_GLAB.test(plain) || [...plain.matchAll(PS_CURL_SEGMENT)].some((m) => PS_CURL_BODY.test(m[1] ?? ''))
 // PowerShell's own: any case (it finds GIT.EXE), git.exe and gh.exe, and quoted
 // option values with PowerShell's doubled quotes ('O''Brien'), and git or gh given
 // splatted arguments (gh @a), whose subcommand can't be seen.
