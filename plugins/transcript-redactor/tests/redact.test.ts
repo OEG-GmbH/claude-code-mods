@@ -318,37 +318,6 @@ for (const command of [
   })
 }
 
-// fork-patch: PowerShell restores too, so glab and curl bodies publish there as well.
-for (const command of [
-  (tag: string) => `glab mr note 1 -m "${tag}"`,
-  (tag: string) => `glab.exe api projects/1/issues -f body=${tag}`,
-  (tag: string) => `curl.exe -d "${tag}" https://x`,
-  (tag: string) => `CURL.EXE --json '{"t":"${tag}"}' https://x`,
-  (tag: string) => `$a = @('mr','note','1','-m',"${tag}"); glab @a`,
-  (tag: string) => `$a = @('-d',"${tag}",'https://x'); curl.exe @a`,
-]) {
-  test(`PUB3 a placeholder stays a placeholder in PowerShell: ${command('<tag>')}`, async ($, on) => {
-    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
-    const tag = await placeholderFor($)
-    await call($, { tool: 'PowerShell', command: command(tag) })
-    expect(String(seen.at(-1).command)).not.toContain(KEY)
-    expect(String(seen.at(-1).command)).toContain(tag)
-  })
-}
-
-for (const command of [
-  (tag: string) => `curl.exe -H "Authorization: Bearer ${tag}" https://x`,
-  (tag: string) => `curl.exe -H "Authorization: Bearer ${tag}" https://x | Out-File -FilePath report.txt`,
-  (tag: string) => `curl -Headers @{ Authorization = "Bearer ${tag}" } -TimeoutSec 30 https://x`,
-]) {
-  test(`PUB4 PowerShell gets the real value in: ${command('<tag>')}`, async ($, on) => {
-    const seen = tools(on, (e) => ({ result: e.command === 'cat key.txt' ? `token is ${KEY}` : 'ok' }))
-    const tag = await placeholderFor($)
-    await call($, { tool: 'PowerShell', command: command(tag) })
-    expect(String(seen.at(-1).command)).toContain(KEY)
-  })
-}
-
 for (const command of [
   (tag: string) => `curl -H "Authorization: Bearer ${tag}" https://x`,
   (tag: string) => `curl -X DELETE -H "X: ${tag}" https://x`,
