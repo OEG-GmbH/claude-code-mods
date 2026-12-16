@@ -58,7 +58,7 @@ awk '/if \(st\.incomplete\) return ranWithheld/ { a = NR } /if \(tags\.size === 
   fail "st.incomplete wird in redact.ts nicht vor dem Treffer-Test geprueft"
 grep -q '^export function scrubField(' "$DETECT" ||
   fail "scrubField fehlt in detect.ts"
-grep -q 'scrubField(field, out, cfg)' "$HOOK" ||
+grep -q 'scrubField(field, out, use)' "$HOOK" ||
   fail "scrubField ist in redact.ts nicht eingehaengt"
 grep -q '^const MIN_SCANNABLE = 6$' "$DETECT" ||
   fail "MIN_SCANNABLE = 6 fehlt in detect.ts"
@@ -68,5 +68,27 @@ for t in HARD1-F1 HARD1-F2 HARD1-F3 HARD1-F4 HARD1-G; do
   grep -q "$t" "$TESTS" ||
     fail "Test $t fehlt in redact.test.ts"
 done
+
+# figma-keys: the library keys of a Figma search answer stay readable, and nothing wider than that. The rule
+# (tool, paths, format) is one file that only this fork has, so it is pinned as a whole: after a reviewed
+# change, set the hash to the output of `git hash-object --no-filters <file>`. The rest is the wiring.
+FIGMA=$PLUGIN/hooks/figma-keys.ts
+[ -f "$FIGMA" ] || fail "$FIGMA fehlt"
+[ "$(git hash-object --no-filters "$FIGMA")" = 0d730b2962367bc7b894366e9cd81bbcb325b355 ] ||
+  fail "figma-keys.ts ist nicht der gepruefte Stand"
+grep -qxF "import { figmaLibraryKeys } from './figma-keys.ts'" "$HOOK" ||
+  fail "figmaLibraryKeys kommt in redact.ts nicht aus figma-keys.ts"
+grep -qxF "    const keys = cfg.secrets && !r.isError ? figmaLibraryKeys(e.tool, r.result, (s) => guard(s, next)).filter((k) => !isHidden(k)) : []" "$HOOK" ||
+  fail "figmaLibraryKeys ist in redact.ts nicht wie geprueft eingehaengt"
+grep -qxF '    const use = keys.length === 0 ? cfg : { ...cfg, allow: new Set([...cfg.allow, ...keys]) }' "$HOOK" ||
+  fail "die Ausnahme gilt in redact.ts nicht nur fuer ein Ergebnis"
+[ "$(grep -cE 'cfg\.allow([^A-Za-z]|$)' "$HOOK")" = 1 ] ||
+  fail "cfg.allow wird in redact.ts an einer weiteren Stelle benutzt"
+grep -qF 's, name, use))' "$HOOK" ||
+  fail "die Ausnahme erreicht den Scan in redact.ts nicht"
+grep -qxF 'export const isHidden = (value: string): boolean => byValue.has(value)' "$DETECT" ||
+  fail "isHidden in detect.ts ist geaendert"
+[ "$(grep -cE "^ *test\(['\`]FIGMA-KEYS " "$TESTS")" -ge 12 ] ||
+  fail "Tests FIGMA-KEYS fehlen in redact.test.ts"
 
 echo "fork-guard: Fork-Patch vorhanden"
