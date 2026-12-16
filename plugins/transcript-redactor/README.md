@@ -61,6 +61,7 @@ And kept, because hiding it would only add noise:
 - **Alphabets.** A long token that uses every character once is a charset constant.
 - **MCP tool names.** `mcp__<server>__<tool>` is judged one part at a time, so a server name holding a UUID doesn't hide the tool from Claude. A random part is still hidden.
 - **Bare hex.** A 40-character hex run is a git SHA far more often than a key, so it only counts when a key name sits in front of it.
+- **Figma library keys.** In an answer of the claude.ai Figma connector's `search_design_system`, the keys of components, variables, variable collections and styles (40 lowercase hex characters) stay readable, because an import needs them. Other fields and other tools are scanned as usual, and a value hidden earlier in the session stays hidden.
 
 With `pii` on, public IPv4 addresses and full-form IPv6 addresses are hidden. Email addresses are hidden too unless `hideEmails` is `false`, except `noreply@`, documentation domains like `@example.com`, and anything in `allowEmails`.
 

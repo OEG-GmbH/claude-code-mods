@@ -5,6 +5,7 @@ import {
   scrubPii,
   scrubField,
   isSecretField,
+  isHidden,
   restore,
   mint,
   walk,
@@ -12,6 +13,7 @@ import {
   escapeLiteralTags,
   type WalkState,
 } from './detect.ts'
+import { figmaLibraryKeys } from './figma-keys.ts'
 
 // transcript-redactor: keeps secrets (and, if asked, email addresses) out of
 // the session transcript. Everything that decides what a secret is lives in
@@ -99,9 +101,10 @@ export const register: Register = (on, options) => {
   const cfg = makeConfig(options as Record<string, unknown>)
 
   // `field` is the name of the field a string of a structured result sits in; `''` for plain text.
-  const scrub = (text: string, field = ''): string => {
+  // `use` is the config of one call, when that call exempts values of its own.
+  const scrub = (text: string, field = '', use = cfg): string => {
     let out = text
-    if (cfg.secrets) out = scrubField(field, out, cfg)
+    if (cfg.secrets) out = scrubField(field, out, use)
     if (cfg.pii) out = scrubPii(out, cfg)
     return out
   }
@@ -172,6 +175,9 @@ export const register: Register = (on, options) => {
     // A string under a field named like a secret is judged by that name (fork-patch hardening-1), so it is cached per
     // name: one map per name, so no string can ever collide with another name's entry.
     const memos = new Map<string, Map<string, string>>()
+    // fork-patch(figma-keys): the library keys of a Figma search answer are exempt in this one result.
+    const keys = cfg.secrets && !r.isError ? figmaLibraryKeys(e.tool, r.result, (s) => guard(s, next)).filter((k) => !isHidden(k)) : []
+    const use = keys.length === 0 ? cfg : { ...cfg, allow: new Set([...cfg.allow, ...keys]) }
     const clean = (s: string, field = ''): string => {
       const name = cfg.secrets && isSecretField(field) ? field : ''
       let memo = memos.get(name)
@@ -179,7 +185,7 @@ export const register: Register = (on, options) => {
       const done = memo.get(s)
       if (done !== undefined) return done
       guard(s, next)
-      const out = rehideHanded(scrub(escape ? escapeLiteralTags(s) : s, name))
+      const out = rehideHanded(scrub(escape ? escapeLiteralTags(s) : s, name, use))
       memo.set(s, out)
       return out
     }

@@ -111,6 +111,10 @@ export function keepSecret(value: string): string {
   return tag
 }
 
+// fork-patch(figma-keys): whether exactly this value has been hidden this session. The echo rule below finds
+// only the distinctive ones again, so a caller that exempts a value asks here first.
+export const isHidden = (value: string): boolean => byValue.has(value)
+
 // How many times a value has been hidden this session. A hook reads it before
 // and after a scrub to learn whether anything changed.
 export function hiddenCount(): number {
