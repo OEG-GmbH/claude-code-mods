@@ -34,7 +34,7 @@
       "name": "decision-tree",
       "source": "./plugins/decision-tree",
       "description": "When Claude ends a reply with a question, explains the choice in a side pane and lets you explore any option, or your own, in a real forked session",
-      "version": "0.2.4",
+      "version": "0.3.1",
       "author": {
         "name": "Ray Amjad"
       },
@@ -74,7 +74,7 @@
       "name": "prompt-bouncer",
       "source": "./plugins/prompt-bouncer",
       "description": "Bounces vague prompts before Claude sees them, and suggests the project's own term",
-      "version": "0.1.3",
+      "version": "0.2.1",
       "author": {
         "name": "Ray Amjad"
       },
