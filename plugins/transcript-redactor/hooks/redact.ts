@@ -33,7 +33,15 @@ const SCAN_CAP = 16_000_000
 // The mod running these hooks. `name` goes on every message the user sees.
 // `liveTools` are its own tools whose answer carries live placeholders, so they
 // are not turned into quoted (LITERAL) ones; the subagent tools always are.
-export type Host = { name: string; liveTools?: readonly string[] }
+// `onUse` hears each tool call once it has run or been refused: the call as the
+// model wrote it, the placeholders that were swapped for real values in it
+// (never the values; often none), and whether it was refused. A line it
+// returns is shown on the tool's row.
+export type Host = {
+  name: string
+  liveTools?: readonly string[]
+  onUse?: (e: { tool: string; tool_use_id?: string; agentId?: string; [k: string]: unknown }, tags: string[], isRefused: boolean) => string | undefined
+}
 
 // fork-patch(hardening-1, findings 1 and 3): the answer for a call that already ran and whose result cannot be
 // given on. The engine words a deny after a tool that answered without error as "<tool> ran, and a plugin
@@ -116,8 +124,79 @@ const POWERSHELL_ACTIVE = /[,@\u2018-\u201E]/
 const SHELLS = new Set(['Bash', 'PowerShell'])
 // A PowerShell command with its ` line breaks joined and a lone --% (stop
 // parsing) dropped, as the program it starts sees them. For matching only.
-export const psPlain = (command: string): string =>
-  command.replace(/`\r?\n/g, ' ').replace(/(^|\s)--%(?=\s|$)/g, '$1')
+// A --% inside quotes is part of that string (a folder named "Repo --% prod")
+// and is kept, so the guard reads the same path git is given. Comments and
+// here-strings are copied as they are.
+const PS_DOUBLE = /["\u201C\u201D\u201E]/
+const PS_SINGLE = /['\u2018\u2019\u201A\u201B]/
+export const psPlain = (command: string): string => {
+  // ` line breaks are joined as the scan goes, not first: in a # comment a
+  // ` is plain text, and the line break after it still ends the comment
+  const s = command
+  let out = ''
+  let quote: 'double' | 'single' | null = null
+  const lineBreakAt = (i: number): number => (s[i] === '\n' ? 1 : s[i] === '\r' && s[i + 1] === '\n' ? 2 : 0)
+  // Copies s from i up to and including the end marker (or to the end), and
+  // returns the index of the last character copied
+  const copyTo = (i: number, end: number): number => {
+    const last = end < 0 ? s.length - 1 : end
+    out += s.slice(i, last + 1)
+    return last
+  }
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    const joined = c === '`' ? lineBreakAt(i + 1) : 0
+    if (joined) {
+      out += ' '
+      i += joined
+      continue
+    }
+    if (quote === 'double') {
+      out += c
+      if (c === '`' && i + 1 < s.length) out += s[++i]
+      else if (PS_DOUBLE.test(c)) quote = null
+      continue
+    }
+    if (quote === 'single') {
+      out += c
+      if (PS_SINGLE.test(c)) quote = null
+      continue
+    }
+    if (c === '`' && i + 1 < s.length) {
+      out += c + s[++i]
+      continue
+    }
+    const tokenStart = i === 0 || /[\s;|&(){}]/.test(s[i - 1])
+    // Comments and here-strings hold text, not syntax: a quote in them
+    // (# don't) opens no string, and a --% in them stays
+    if (c === '<' && s[i + 1] === '#') {
+      const close = s.indexOf('#>', i + 2)
+      i = copyTo(i, close < 0 ? -1 : close + 1)
+      continue
+    }
+    if (c === '#' && tokenStart) {
+      const newline = s.indexOf('\n', i)
+      i = copyTo(i, newline < 0 ? -1 : newline - 1)
+      continue
+    }
+    const here = c === '@' ? /^@(["'“”„‘’‚‛])[ \t]*\r?\n/.exec(s.slice(i)) : null
+    if (here) {
+      const closer = PS_DOUBLE.test(here[1]) ? /\n[ \t]*["“”„]@/g : /\n[ \t]*['‘’‚‛]@/g
+      closer.lastIndex = i + here[0].length - 1
+      const m = closer.exec(s)
+      i = copyTo(i, m ? m.index + m[0].length - 1 : -1)
+      continue
+    }
+    if (PS_DOUBLE.test(c)) quote = 'double'
+    else if (PS_SINGLE.test(c)) quote = 'single'
+    else if (c === '-' && s.startsWith('--%', i) && (i === 0 || /\s/.test(s[i - 1])) && (i + 3 === s.length || /\s/.test(s[i + 3]))) {
+      i += 2
+      continue
+    }
+    out += c
+  }
+  return out
+}
 
 // @-mentioned files the engine attaches as media or a page reference, never
 // as text. When one is too large for $.fs.read it holds no text to check.
@@ -179,12 +258,16 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
     // The real values this call was handed. Whatever the tool prints of them
     // comes back hidden, even bare and short, where no detector would fire.
     const handed = new Set<string>()
+    const handedTags = new Set<string>()
     const restoreTracked = (s: string): string =>
       restore(s) === s
         ? s
         : s.replace(SECRET_TAG, (t) => {
             const v = restore(t)
-            if (v !== t) handed.add(v)
+            if (v !== t) {
+              handed.add(v)
+              handedTags.add(t)
+            }
             return v
           })
     const rehideHanded = (text: string): string => {
@@ -199,6 +282,16 @@ export function redact(on: Parameters<Register>[0], options: Parameters<Register
       }
     }
     const r = await next(input)
+    if (host.onUse) {
+      // A record, not a guard: its failure never changes the call
+      try {
+        const said = host.onUse(e, [...handedTags], r.deny !== undefined)
+        if (said) {
+          $.ui.notice(e.tool_use_id, said)
+          $.ui.toast(said, { timeoutMs: 10000 })
+        }
+      } catch {}
+    }
     if (r.deny !== undefined) {
       // A refusal from beneath may quote the input it refused, real values
       // and all, and the model reads it as the tool's answer.
